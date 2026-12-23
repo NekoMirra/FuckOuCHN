@@ -1,4 +1,4 @@
-import test from '@playwright/test';
+import { test } from '@playwright/test';
 // import Exam from '../src/api/Exam.js';
 import Course from '../src/api/course.js'
 

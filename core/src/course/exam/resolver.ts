@@ -4,6 +4,7 @@ import BaseSubjectResolver, { Subject } from './BaseSubjectResolver.js';
 import MultipleSelection from './MultipleSelection.js';
 import SingleSelection from './SingleSelection.js';
 import ShortAnswer from './ShortAnswer.js';
+import TextSubjectResolver from './TextSubjectResolver.js';
 import TrueOrFalse from './TrueOrFalse.js';
 import FillInBlank from './FillInBlank.js';
 import Cloze from './Cloze.js';
@@ -47,10 +48,15 @@ export function createResolver(
   type: SubjectType,
   subject: Subject,
   aiModel: AIModel,
+  englishMode = false,
 ) {
   const ResolverClass = table[type];
   if (ResolverClass) {
-    return new ResolverClass(subject, aiModel);
+    const resolver = new ResolverClass(subject, aiModel);
+    if (englishMode && resolver instanceof TextSubjectResolver) {
+      resolver.setEnglishMode();
+    }
+    return resolver;
   } else {
     throw new Error(`No resolver found for type ${type}`);
   }

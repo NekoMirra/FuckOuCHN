@@ -1,4 +1,4 @@
-import test, { expect } from '@playwright/test';
+import { test, expect } from '@playwright/test';
 import AIModel from '../src/ai/AIModel.js';
 
 const hasAIEnv = !!(process.env._API && process.env._KEY && process.env._MODEL);

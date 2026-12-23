@@ -1,19 +1,70 @@
 import 'source-map-support/register.js';
 import chalk from 'chalk';
-import { Browser, Locator, Page } from 'playwright-core';
+import type { Browser, Page } from 'playwright-core';
 import { format } from 'util';
 import { exit } from 'process';
 
-import Config, { API_BASE_URL } from './config.js';
+import Config from './config.js';
 import * as Activity from './activity.js';
 import * as Processor from './course/processor.js';
 import * as Search from './course/search.js';
-import { filterCookies, login, LoginConfig, storeCookies } from './login.js';
+import {
+  login,
+  LoginConfig,
+  persistContextCookies,
+} from './login.js';
+import { AuthExpiredError, RiskControlError } from './api/axiosInstance.js';
+import { isSkipped, markSkipped } from './course/skipCache.js';
 import { errorWithRetry, input, waitForSPALoaded } from './utils.js';
-import { CourseInfo } from './course/search.js';
-import { ActivityInfo } from './activity.js';
+import type { CourseInfo } from './course/search.js';
+import type { ActivityInfo } from './activity.js';
+
+// 风控冷却：命中 HTTP 418 后等待并重扫未完成课程，次数有上限，避免无人值守时无限循环
+const RISK_COOLDOWN_MS = (() => {
+  const raw = Number(process.env._RISK_COOLDOWN_MS ?? 30 * 60 * 1000);
+  if (!Number.isFinite(raw)) return 30 * 60 * 1000;
+  return Math.min(2 * 60 * 60 * 1000, Math.max(60 * 1000, raw));
+})();
+
+const RISK_MAX_COOLDOWNS = (() => {
+  const raw = Number(process.env._RISK_MAX_COOLDOWNS ?? 3);
+  if (!Number.isFinite(raw)) return 3;
+  return Math.min(10, Math.max(0, Math.floor(raw)));
+})();
+
+// 运行控制：面板上的暂停/继续/停止只改这里的状态，活动处理前统一等待
+type RunnerControlState = 'running' | 'paused' | 'stopped';
+
+let controlState: RunnerControlState = 'running';
+
+class RunnerStoppedError extends Error {
+  constructor() {
+    super('用户已停止运行');
+    this.name = 'RunnerStoppedError';
+  }
+}
+
+function control(action: 'pause' | 'resume' | 'stop'): RunnerControlState {
+  controlState =
+    action === 'pause' ? 'paused' : action === 'resume' ? 'running' : 'stopped';
+  return controlState;
+}
+
+async function waitForControl(): Promise<void> {
+  while (controlState === 'paused') {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 500);
+    await promise;
+  }
+  if (controlState === 'stopped') throw new RunnerStoppedError();
+}
 
 type RunnerProgressEvent =
+  | {
+    kind: 'groupList';
+    groups: Array<{ title: string; percent: string | null; selected: boolean }>;
+    ts: number;
+  }
   | {
     kind: 'groupStart';
     groupTitle: string;
@@ -76,47 +127,10 @@ type RunnerProgressEvent =
 
 class IMSRunner {
   private page?: Page;
+  private readonly selectedTitles = new Set<string>();
   private readonly progressListeners = new Set<(e: RunnerProgressEvent) => void>();
-  constructor() { }
 
-  private parseProgressValue(progress: CourseInfo['progress'], type?: CourseInfo['type']) {
-    // 考试的“完成度”并不可靠（可能需要反复提交到及格线），默认给予更高优先级
-    if (type === 'exam') return -1;
-
-    const p = String(progress ?? '').trim().toLowerCase();
-    if (!p) return 0;
-    if (p === 'full') return 100;
-    const m = p.match(/(\d+(?:\.\d+)?)\s*%/);
-    if (m) {
-      const v = Number(m[1]);
-      return Number.isFinite(v) ? v : 0;
-    }
-    const v = Number(p);
-    return Number.isFinite(v) ? v : 0;
-  }
-
-  private getLowestNDefault(desiredConcurrency: number, totalCourses: number) {
-    // 默认策略：执行所有未完成的课程活动。
-    // 可用 _LOWEST_N 覆盖：0 或不填表示全部，正数表示限制数量。
-    const raw = process.env._LOWEST_N;
-    if (raw == null || String(raw).trim() === '') return totalCourses; // 不填 = 全部
-    const n = Math.floor(Number(raw));
-    if (!Number.isFinite(n) || n === 0) return totalCourses; // 0 = 全部
-    if (n < 0) return totalCourses;
-    return n;
-  }
-
-  private pickLowestProgressCourses(all: CourseInfo[], desiredConcurrency: number) {
-    const n = this.getLowestNDefault(desiredConcurrency, all.length);
-
-    // 保持原始顺序（API 已经按 moduleSort + sort 排序）
-    // 只取前 n 个活动，不再按进度重新排序
-    // 这样可以保证前置活动先被处理
-    const picked = all.slice(0, Math.min(Math.max(n, 1), all.length));
-    return { picked, pickedN: picked.length, totalN: all.length, n };
-  }
-
-  // 视频类活动类型列表
+  // 视频类活动类型列表（需要顺序处理的类型）
   private readonly VIDEO_ACTIVITY_TYPES = new Set([
     'online_video',
     'lesson',
@@ -124,7 +138,22 @@ class IMSRunner {
     'slide',
   ]);
 
-  // 检查活动是否是视频类（需要顺序处理的类型）
+  constructor() { }
+
+  private getLowestNLimit(totalCourses: number) {
+    const raw = process.env._LOWEST_N;
+    if (raw == null || String(raw).trim() === '') return totalCourses;
+    const n = Math.floor(Number(raw));
+    if (!Number.isFinite(n) || n <= 0) return totalCourses;
+    return n;
+  }
+
+  private pickCourses(all: CourseInfo[]) {
+    const n = this.getLowestNLimit(all.length);
+    const picked = all.slice(0, Math.min(Math.max(n, 1), all.length));
+    return { picked, pickedN: picked.length, totalN: all.length, n };
+  }
+
   private isVideoActivity(type: string): boolean {
     return this.VIDEO_ACTIVITY_TYPES.has(type);
   }
@@ -144,10 +173,43 @@ class IMSRunner {
     }
   }
 
+  private emitGroupList(listItems: ActivityInfo[]) {
+    this.emitProgress({
+      kind: 'groupList',
+      groups: listItems.map((it) => ({
+        title: it.title,
+        percent: it.percent ?? null,
+        selected: this.selectedTitles.has(it.title),
+      })),
+      ts: Date.now(),
+    });
+  }
+
+  // 面板展示的是站点完成度，每跑完一个课程组重新取一次，避免用本地任务数冒充进度
+  private async refreshGroupProgress(listItems: ActivityInfo[]) {
+    try {
+      const fresh = await Activity.getActivities();
+      const byTitle = new Map(fresh.map((it) => [it.title, it.percent ?? null]));
+      for (const it of listItems) {
+        if (byTitle.has(it.title)) it.percent = byTitle.get(it.title) ?? null;
+      }
+      this.emitGroupList(listItems);
+      const sample = listItems
+        .slice(0, 3)
+        .map((it) => `${it.title} ${it.percent ?? '?'}`)
+        .join('、');
+      console.log(chalk.gray(`🔁 课程组完成度已刷新：${sample}`));
+    } catch (e) {
+      console.warn(
+        '⚠️ 刷新课程组完成度失败:',
+        e instanceof Error ? e.message : String(e),
+      );
+    }
+  }
+
   private getConcurrency() {
     const raw = Number(process.env._CONCURRENCY ?? 1);
     const n = Number.isFinite(raw) ? Math.floor(raw) : 1;
-    // 过高的并发更容易触发风控/限流，也会让 UI 更不稳定；先做一个硬上限。
     // 允许设置为 0：表示“自动并发”（按课程数，最多 6）。
     return Math.min(Math.max(n, 0), 6);
   }
@@ -161,7 +223,6 @@ class IMSRunner {
 
   private isLikelyUiPageByUrl(p: Page) {
     const u = (p.url?.() ?? '').toLowerCase();
-    // UI 页面加载的是 index.html；automation 初始为 automation.html，随后会跳到学习平台。
     return u.includes('/index.html') || u.endsWith('index.html');
   }
 
@@ -176,12 +237,10 @@ class IMSRunner {
 
   private async collectNonUiPages(context: ReturnType<Page['context']>) {
     const pages = context.pages();
-    const result: Page[] = [];
-    for (const p of pages) {
-      if (await this.isUiPage(p)) continue;
-      result.push(p);
-    }
-    return result;
+    const checks = await Promise.all(
+      pages.map(async (p) => ({ p, isUi: await this.isUiPage(p) })),
+    );
+    return checks.filter((x) => !x.isUi).map((x) => x.p);
   }
 
   private async waitForWorkerPages(
@@ -195,7 +254,7 @@ class IMSRunner {
     while (Date.now() - start < timeoutMs) {
       last = await this.collectNonUiPages(context);
       if (last.length >= needed) return last;
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 200));
     }
 
     return last;
@@ -209,63 +268,79 @@ class IMSRunner {
   async start(page: Page) {
     this.page = page;
 
-    // 补丁：包装 Page.waitForFunction，捕获 TimeoutError 并返回 false，避免单次 wait 导致整个流程失败
-    try {
-      const proto: any = Object.getPrototypeOf(page);
-      if (!proto.__waitForFunctionPatched) {
-        const orig = proto.waitForFunction;
-        proto.__waitForFunctionPatched = true;
-        proto.waitForFunction = async function (fn: any, options?: any, ...args: any[]) {
-          try {
-            return await orig.apply(this, [fn, options, ...args]);
-          } catch (e: any) {
-            const msg = String(e?.message ?? '');
-            if (msg && msg.includes('Timeout')) {
-              console.warn('⚠️ Page.waitForFunction 超时被捕获（已包裹），返回 false：', msg);
-              return false; // 以 false 表示未满足条件，但不要抛出异常
-            }
-            throw e;
-          }
-        };
-        console.log('🔧 已为 Page.waitForFunction 安装超时捕获补丁');
-      }
-    } catch (e) {
-      console.warn('⚠️ 安装 waitForFunction 补丁失败:', (e as any)?.message ?? e);
+    if (await this.checkRiskStatus(page)) {
+      throw new RiskControlError('页面检测到风控封禁提示，已自动停止运行以保护账号');
     }
-    // page.on('response', async (response) => {
-    //   (await response.body()).
-    //   const url = response.url();
-    //   if (url.includes('forbidden') || url.includes('banned')) {
-    //     console.log(chalk.red('⚠️ 发现风控响应:'), url);
-    //     await page.screenshot({ path: 'banned.png' });
-    //     exit(1);
-    //   }
-    // });
-
-    await this.checkRiskStatus(page);
     await this.initSession(page);
 
     const listItems = await Activity.getActivities();
     const selected = await this.selectCourseGroup(listItems);
+    this.selectedTitles.clear();
+    for (const it of selected) this.selectedTitles.add(it.title);
 
-    // 自动导航到我的课程页，确保课程列表/SPA 状态已就绪（可解决某些页面跳转后定位问题）
-    if (selected.length > 0) {
+    this.emitGroupList(listItems);
+    console.log(
+      chalk.gray(
+        `🧭 已下发课程组完成度到面板（${listItems.length} 组，执行顺序按完成度升序）`,
+      ),
+    );
+
+    let lastResumeAt = 0;
+
+    // 长课程组跑几十分钟，面板上的完成度不能只在组结束时变一次
+    setInterval(() => {
+      void this.refreshGroupProgress(listItems);
+    }, 120000).unref();
+
+    for (let attempt = 0; ; attempt++) {
       try {
-        console.log(chalk.gray(`📍 自动导航到我的课程界面: ${Config.urls.userCourses()}`));
-        await page.goto(Config.urls.userCourses(), { timeout: 1000 * 60, waitUntil: 'domcontentloaded' });
-        await waitForSPALoaded(page);
+        for (const item of selected) {
+          console.log(chalk.bold('-'.repeat(60)));
+          console.log(chalk.cyan(`开始执行课程组: ${item.title}`));
+          await this.processCourseGroup(page, item);
+          await this.refreshGroupProgress(listItems);
+        }
+
+        console.log(chalk.greenBright('🎉 全部课程执行完毕!'));
+        return;
       } catch (e) {
-        console.warn(chalk.yellow('⚠️ 自动导航到我的课程界面失败，继续执行（非致命）'));
+        if (e instanceof RunnerStoppedError) {
+          console.log(chalk.yellow('⏹️ 已按要求停止运行'));
+          return;
+        }
+        if (!(e instanceof RiskControlError) || attempt >= RISK_MAX_COOLDOWNS) {
+          throw e;
+        }
+
+        const sinceResume = Date.now() - lastResumeAt;
+        if (lastResumeAt > 0 && sinceResume < 5 * 60 * 1000) {
+          throw new RiskControlError(
+            `冷却恢复后 ${(sinceResume / 60000).toFixed(1)} 分钟内再次触发风控，当前请求密度仍超限`,
+          );
+        }
+
+        const minutes = (RISK_COOLDOWN_MS / 60000).toFixed(1);
+        console.log(
+          chalk.yellow(
+            `⏳ [${new Date().toISOString()}] 触发风控，冷却 ${minutes} 分钟后继续（第 ${attempt + 1}/${RISK_MAX_COOLDOWNS} 次）`,
+          ),
+        );
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, RISK_COOLDOWN_MS);
+        await promise;
+
+        await this.initSession(page);
+        if (await this.checkRiskStatus(page)) {
+          throw new RiskControlError('冷却后仍检测到风控封禁提示，停止运行');
+        }
+        lastResumeAt = Date.now();
+        console.log(
+          chalk.yellow(
+            `▶️ [${new Date().toISOString()}] 冷却结束，会话已刷新，重新扫描未完成课程`,
+          ),
+        );
       }
     }
-
-    for (const item of selected) {
-      console.log(chalk.bold('-'.repeat(60)));
-      console.log(chalk.cyan(`开始执行课程组: ${item.title}`));
-      await this.processCourseGroup(page, item);
-    }
-
-    console.log(chalk.greenBright('🎉 全部课程执行完毕!'));
   }
 
   // 检查风控状态
@@ -273,30 +348,25 @@ class IMSRunner {
     const blockedText =
       '您好，您的账号被检测到异常访问行为，您的账号将被禁止访问教学平台，时限1小时。';
 
-    // 检查页面中是否包含风控提示
-    const count = await page.getByText(blockedText, { exact: false }).count();
+    const count = await page
+      .getByText(blockedText, { exact: false })
+      .count()
+      .catch(() => 0);
 
     if (count > 0) {
       console.error(chalk.bgRed(`⚠️ 检测到风控提示，账号可能已被封禁1小时`));
-      await page.screenshot({ path: 'risk_detected.png', fullPage: true });
+      await page
+        .screenshot({ path: 'risk_detected.png', fullPage: true })
+        .catch(() => void 0);
       return true;
     }
 
     return false;
   }
 
-  // 初始化会话 cookie
+  // 初始化会话 cookie（通过 Playwright context.cookies 捕获包含 HttpOnly 与 WAF 在内的完整 Cookie）
   private async initSession(page: Page) {
-    const cs = await page.evaluate(
-      async () => await (window as any).cookieStore.getAll(),
-    );
-
-    await storeCookies(
-      filterCookies(cs, ['session']).map((cookie) => ({
-        ...cookie,
-        domain: API_BASE_URL.replace(/^https:\/\//, ''),
-      })),
-    );
+    await persistContextCookies(page.context());
   }
 
   // 用户选择课程组
@@ -309,7 +379,6 @@ class IMSRunner {
     );
 
     const parseGroupPercent = (raw: ActivityInfo['percent']) => {
-      // completeness 有时是 "81.5"，也可能是 "81.5%" 或 null
       const s = String(raw ?? '').trim();
       if (!s) return NaN;
       const m = s.match(/(\d+(?:\.\d+)?)/);
@@ -321,7 +390,6 @@ class IMSRunner {
     const pickUncompleted = () => {
       const uncompleted = listItems.filter((it) => {
         const p = parseGroupPercent(it.percent);
-        // percent 为空/解析失败时不强行过滤；有时接口不返回百分比。
         if (!Number.isFinite(p)) return true;
         return p < 100;
       });
@@ -342,26 +410,53 @@ class IMSRunner {
         const pa = parseGroupPercent(a.percent);
         const pb = parseGroupPercent(b.percent);
 
-        // 无法解析时放后面，尽量先跑“明确进度低”的
         const aBad = !Number.isFinite(pa);
         const bBad = !Number.isFinite(pb);
         if (aBad !== bBad) return aBad ? 1 : -1;
         if (Number.isFinite(pa) && Number.isFinite(pb) && pa !== pb) return pa - pb;
 
-        // 同进度时按标题稳定排序
         return a.title.localeCompare(b.title, 'zh-CN');
       });
       return sorted.slice(0, n);
     };
 
-    // 1) 环境变量强制选择（用于 Electron/无控制台环境，或“无法输入序号”的场景）
+    const compareGroups = (a: ActivityInfo, b: ActivityInfo) => {
+      const pa = parseGroupPercent(a.percent);
+      const pb = parseGroupPercent(b.percent);
+      const aBad = !Number.isFinite(pa);
+      const bBad = !Number.isFinite(pb);
+      if (aBad !== bBad) return aBad ? 1 : -1;
+      if (Number.isFinite(pa) && Number.isFinite(pb) && pa !== pb) return pa - pb;
+      return a.title.localeCompare(b.title, 'zh-CN');
+    };
+
+    // 1) 环境变量强制选择
     const envIndexRaw =
       process.env._GROUP_INDEX ?? process.env._GROUP ?? process.env._COURSE_GROUP;
     if (envIndexRaw != null && String(envIndexRaw).trim() !== '') {
-      const n = Number(String(envIndexRaw).trim());
+      const parts = String(envIndexRaw)
+        .trim()
+        .split(/[,，\s]+/)
+        .filter(Boolean);
+      const nums = parts.map((p) => Math.floor(Number(p)));
+      if (parts.length > 1 && nums.every((n) => Number.isFinite(n))) {
+        const picked = nums
+          .map((n) => listItems[n - 1])
+          .filter((it): it is ActivityInfo => Boolean(it));
+        if (picked.length > 0) {
+          console.log(
+            chalk.gray(
+              `\n✅ 使用 _GROUP_INDEX 多选：${picked.map((x) => x.title).join('、')}`,
+            ),
+          );
+          return [...picked].sort(compareGroups);
+        }
+      }
+      const n = Number(String(parts[0] ?? '').trim());
       if (Number.isFinite(n)) {
         const idx = Math.floor(n);
-        if (idx === 0) return listItems;
+        // 0 = 全部课程组，按完成度从低到高排序，优先刷落后的
+        if (idx === 0) return [...listItems].sort(compareGroups);
         if (idx >= 1 && idx <= listItems.length) return [listItems[idx - 1]];
         console.warn(
           chalk.yellow(
@@ -434,7 +529,6 @@ class IMSRunner {
       ]),
     ).trim();
 
-    // 超时/空输入：默认只跑“未完成的课程组”（避免直接全刷导致窗口/日志很乱）。
     if (!userInput) {
       const chosen = pickLowestGroups();
       if (chosen.length > 0) {
@@ -464,17 +558,9 @@ class IMSRunner {
   // 执行课程组（支持智能串行/并行）
   private async processCourseGroup(page: Page, item: ActivityInfo) {
     try {
-      // API 已经只返回未完成的活动，无需额外过滤
-      let allCourses = await Search.getUncompletedCourses(page, item);
+      const allCourses = await Search.getUncompletedCourses(page, item);
 
-      // 防止复选框影响 (页面可能没有 checkbox，忽略错误)
-      await page.locator('input[type="checkbox"]').setChecked(false).catch(() => void 0);
-
-      const desiredConcurrency = this.resolveConcurrencyForCourses(allCourses.length);
-      let { picked: courses, pickedN, totalN } = this.pickLowestProgressCourses(
-        allCourses,
-        desiredConcurrency,
-      );
+      const { picked: courses, pickedN, totalN, n: limitN } = this.pickCourses(allCourses);
       const concurrency = this.resolveConcurrencyForCourses(courses.length);
 
       if (totalN > 0 && pickedN > 0 && pickedN < totalN) {
@@ -508,40 +594,108 @@ class IMSRunner {
       const videoActivities = courses.filter((c) => this.isVideoActivity(c.type));
       const nonVideoActivities = courses.filter((c) => !this.isVideoActivity(c.type));
 
-      // 1. 先串行处理视频类活动（因为有前置依赖）
+      // 1. 处理视频类活动：已读上报走接口，不依赖播放顺序，允许并发
       if (videoActivities.length > 0) {
-        console.log(
-          chalk.cyan(
-            `📹 检测到 ${videoActivities.length} 个视频活动，将按顺序串行处理（避免前置依赖问题）`,
-          ),
-        );
+        const videoConcurrency = Math.min(concurrency, videoActivities.length);
+        if (videoConcurrency > 1) {
+          console.log(
+            chalk.cyan(
+              `📹 检测到 ${videoActivities.length} 个视频活动，使用 ${videoConcurrency} 个窗口并发处理`,
+            ),
+          );
+          await this.processCourseGroupConcurrently(
+            page,
+            item,
+            videoActivities,
+            videoConcurrency,
+          );
 
-        let processedCount = 0;
-        for (const [i, course] of videoActivities.entries()) {
-          await this.processSingleCourse(page, item.title, course, i + 1, videoActivities.length);
-          processedCount++;
+          // 并发跑完后补扫一次：播放类活动可能解锁后续视频
+          const remainingBudget = limitN - (videoActivities.length + nonVideoActivities.length);
+          if (remainingBudget > 0) {
+            const queued = new Set(videoActivities.map((c) => c.activityId));
+            const refreshed = await Search.getUncompletedCourses(page, item);
+            const newlyUnlocked = refreshed
+              .filter((c) => this.isVideoActivity(c.type) && !queued.has(c.activityId))
+              .slice(0, remainingBudget);
+            if (newlyUnlocked.length > 0) {
+              console.log(chalk.green(`✅ 发现并追加 ${newlyUnlocked.length} 个新解锁的视频活动`));
+              await this.processCourseGroupConcurrently(
+                page,
+                item,
+                newlyUnlocked,
+                Math.min(concurrency, newlyUnlocked.length),
+              );
+            }
+          }
+        } else {
+          console.log(
+            chalk.cyan(`📹 检测到 ${videoActivities.length} 个视频活动，单窗口顺序处理`),
+          );
 
-          // 每处理完一个视频，检查是否需要刷新活动列表以解锁后续活动
-          // 只在处理中间视频时刷新，最后一个不需要
-          if (i < videoActivities.length - 1 && (i + 1) % 3 === 0) {
-            console.log(chalk.gray('🔄 刷新活动列表以检查新解锁的活动...'));
-            allCourses = await Search.getUncompletedCourses(page, item);
-            // 更新剩余的视频活动列表（可能有新解锁的）
-            const remaining = allCourses.filter(
-              (c) => this.isVideoActivity(c.type) && !courses.slice(0, i + 1).some((done) => done.activityId === c.activityId),
-            );
-            if (remaining.length > videoActivities.length - processedCount) {
-              console.log(chalk.green(`✅ 发现 ${remaining.length - (videoActivities.length - processedCount)} 个新解锁的视频活动`));
+          const queuedVideoIds = new Set(videoActivities.map((c) => c.activityId));
+          for (let i = 0; i < videoActivities.length; i++) {
+            const course = videoActivities[i];
+            try {
+              await this.processSingleCourse(
+                page,
+                item.title,
+                course,
+                i + 1,
+                videoActivities.length,
+              );
+            } catch (e) {
+              if (e instanceof RiskControlError || e instanceof AuthExpiredError) throw e;
+              console.error(
+                chalk.red(
+                  `跳过失败视频活动: ${course.activityName ?? course.activityId} - ${e instanceof Error ? e.message : String(e)}`,
+                ),
+              );
+            }
+
+            // 每处理完 3 个视频检查是否有新解锁的视频，真正追加到队列而非丢弃
+            const remainingBudget = limitN - (videoActivities.length + nonVideoActivities.length);
+            if (remainingBudget > 0 && (i + 1) % 3 === 0) {
+              console.log(chalk.gray('🔄 刷新活动列表以检查新解锁的活动...'));
+              const refreshed = await Search.getUncompletedCourses(page, item);
+              const newlyUnlocked = refreshed.filter(
+                (c) => this.isVideoActivity(c.type) && !queuedVideoIds.has(c.activityId),
+              );
+              const toAdd = newlyUnlocked.slice(0, remainingBudget);
+              if (toAdd.length > 0) {
+                for (const act of toAdd) {
+                  queuedVideoIds.add(act.activityId);
+                  videoActivities.push(act);
+                }
+                console.log(
+                  chalk.green(`✅ 发现并追加 ${toAdd.length} 个新解锁的视频活动`),
+                );
+              }
             }
           }
         }
       }
 
-      // 2. 然后处理非视频类活动（可以并发）
+      // 2. 处理非视频类活动（支持并发）
       if (nonVideoActivities.length > 0) {
         if (concurrency <= 1 || nonVideoActivities.length <= 1) {
           for (const [i, course] of nonVideoActivities.entries()) {
-            await this.processSingleCourse(page, item.title, course, i + 1, nonVideoActivities.length);
+            try {
+              await this.processSingleCourse(
+                page,
+                item.title,
+                course,
+                i + 1,
+                nonVideoActivities.length,
+              );
+            } catch (e) {
+              if (e instanceof RiskControlError || e instanceof AuthExpiredError) throw e;
+              console.error(
+                chalk.red(
+                  `跳过失败活动: ${course.activityName ?? course.activityId} - ${e instanceof Error ? e.message : String(e)}`,
+                ),
+              );
+            }
           }
         } else {
           console.log(
@@ -549,11 +703,14 @@ class IMSRunner {
               `⚡ 非视频活动并发处理：${Math.min(concurrency, nonVideoActivities.length)} 个窗口`,
             ),
           );
-          await this.processCourseGroupConcurrently(page, item, nonVideoActivities, concurrency);
+          await this.processCourseGroupConcurrently(
+            page,
+            item,
+            nonVideoActivities,
+            concurrency,
+          );
         }
       }
-
-      await this.goBackToCourseList(page);
 
       this.emitProgress({
         kind: 'groupEnd',
@@ -571,33 +728,11 @@ class IMSRunner {
         message: String(e?.message ?? e),
         ts: Date.now(),
       });
+
+      if (e instanceof RiskControlError || e instanceof AuthExpiredError) {
+        throw e;
+      }
     }
-  }
-
-  private async openCourseGroupListPage(page: Page, item: ActivityInfo) {
-    await page.goto(`${Config.urls.course()}/${item.id}/ng#/`, {
-      timeout: 1000 * 60,
-      waitUntil: 'domcontentloaded',
-    });
-    await page.waitForURL(RegExp(`^${Config.urls.course()}.*`), {
-      timeout: 1000 * 60,
-      waitUntil: 'domcontentloaded',
-    });
-
-    await waitForSPALoaded(page);
-
-    // 尽量展开全部，避免 locator 找不到（按钮显示“展开”表示当前未展开）
-    const expandBtn = page.getByText(/全部(?:收起|展开)/);
-    const expandText = ((await expandBtn.textContent().catch(() => '')) ?? '').trim();
-    if (expandText.includes('展开')) {
-      await expandBtn.click().catch(() => void 0);
-      await page.waitForLoadState('domcontentloaded');
-      await waitForSPALoaded(page);
-    }
-
-    // 关闭过滤/复选框，避免列表动态变化导致定位错乱
-    await page.locator('input[type="checkbox"]').setChecked(false).catch(() => void 0);
-    await waitForSPALoaded(page);
   }
 
   private async processCourseGroupConcurrently(
@@ -609,17 +744,12 @@ class IMSRunner {
     const context = mainPage.context();
     const workerCount = Math.min(concurrency, courses.length);
 
-    // Electron + CDP 场景下，Target.createTarget 可能不支持，context.newPage() 会直接报错。
-    // 所以这里优先复用已有窗口对应的 pages。
-    // 之前只按 window.name==='IMS_AUTOMATION' 过滤，偶发会因为窗口未就绪导致 evaluate 失败，结果只拿到 1 个 worker。
-    // 这里改为：排除 UI 页面后尽可能收集所有非 UI pages，并短暂轮询等待窗口就绪。
     let nonUiPages = await this.waitForWorkerPages(context, workerCount, 5000);
 
-    // 保证 mainPage 在列表最前（方便 W1 固定为主窗口，日志/行为更稳定）
+    // 保证 mainPage 在列表最前（W1 固定为主窗口）
     nonUiPages = [mainPage, ...nonUiPages.filter((p) => p !== mainPage)];
     const workerPages = nonUiPages.slice(0, workerCount);
 
-    // 尝试补足（在非 Electron/非受限 CDP 的环境里可用）；失败则降级。
     while (workerPages.length < workerCount) {
       try {
         workerPages.push(await context.newPage());
@@ -653,24 +783,20 @@ class IMSRunner {
       ),
     );
 
-    await Promise.all(
-      workerPages.map(async (p, i) => {
-        // 给每个 worker 一个轻微错峰，减少同时请求导致的风控概率
-        await new Promise((r) => setTimeout(r, i * 400));
-        await this.openCourseGroupListPage(p, item);
-      }),
-    );
-
+    // 直接使用 URL 导航，不再预先为每个 worker 打开课程组列表页（省去每窗口 3x SPA 等待）
     let next = 0;
     await Promise.all(
       workerPages.map(async (p, wi) => {
         const tag = `W${wi + 1}`;
+        // 轻微错峰启动，降低瞬间并发尖峰
+        if (wi > 0) {
+          await new Promise((r) => setTimeout(r, wi * 250));
+        }
         while (true) {
           const idx = next++;
           if (idx >= courses.length) return;
           const course = courses[idx];
 
-          // 并发模式下，不保证按序输出；用 tag 帮助区分日志
           await this.processSingleCourse(
             p,
             item.title,
@@ -694,6 +820,28 @@ class IMSRunner {
     workerTag?: string,
   ) {
     const prefix = workerTag ? `[${workerTag}] ` : '';
+
+    await waitForControl();
+
+    // 站点保留在未完成列表里的必然失败项，重启后不再重复尝试
+    if (isSkipped(course.activityId)) {
+      console.log(`${prefix}⏭️ 已知无法完成，跳过: ${course.activityName}`);
+      this.emitProgress({
+        kind: 'courseSkip',
+        groupTitle,
+        workerTag,
+        index,
+        total,
+        reason: '已知无法完成',
+        course: {
+          activityName: course.activityName,
+          type: course.type,
+          activityId: course.activityId,
+        },
+        ts: Date.now(),
+      });
+      return;
+    }
 
     this.emitProgress({
       kind: 'courseStart',
@@ -767,40 +915,83 @@ class IMSRunner {
       return;
     }
 
-    // 直接通过 URL 导航到活动页面，避免 DOM 点击不稳定
-    const activityUrl = this.buildActivityUrl(course);
-    console.log(`${prefix}📍 导航到活动: ${activityUrl}`);
-
-    try {
-      await page.goto(activityUrl, {
-        timeout: 60000,
-        waitUntil: 'domcontentloaded',
-      });
-    } catch (e) {
-      console.warn(`${prefix}⚠️ 导航失败:`, e);
-      this.emitProgress({
-        kind: 'courseSkip',
-        groupTitle,
-        workerTag,
-        index,
-        total,
-        reason: '导航失败',
-        course: {
-          activityName: course.activityName,
-          type: course.type,
-          activityId: course.activityId,
-        },
-        ts: Date.now(),
-      });
-      return;
+    if (processor.apiExec) {
+      try {
+        if (await processor.apiExec(course)) {
+          console.log(`${prefix}✅ 已通过接口完成: ${course.activityName}`);
+          this.emitProgress({
+            kind: 'courseDone',
+            groupTitle,
+            workerTag,
+            index,
+            total,
+            course: {
+              activityName: course.activityName,
+              type: course.type,
+              activityId: course.activityId,
+            },
+            ts: Date.now(),
+          });
+          return;
+        }
+      } catch (e) {
+        if (e instanceof RiskControlError || e instanceof AuthExpiredError) throw e;
+        console.warn(`${prefix}⚠️ 接口执行失败，回退页面:`, e);
+      }
     }
 
-    await errorWithRetry(`处理课程: ${course.activityName}`, 3)
+    const needsPage = processor.requiresPage !== false;
+
+    if (needsPage) {
+      const activityUrl = this.buildActivityUrl(course);
+      console.log(`${prefix}📍 导航到活动: ${activityUrl}`);
+
+      try {
+        await page.goto(activityUrl, {
+          timeout: 60000,
+          waitUntil: 'domcontentloaded',
+        });
+      } catch (e) {
+        console.warn(`${prefix}⚠️ 导航失败:`, e);
+        this.emitProgress({
+          kind: 'courseSkip',
+          groupTitle,
+          workerTag,
+          index,
+          total,
+          reason: '导航失败',
+          course: {
+            activityName: course.activityName,
+            type: course.type,
+            activityId: course.activityId,
+          },
+          ts: Date.now(),
+        });
+        return;
+      }
+    }
+
+    let fatalError: unknown = null;
+
+    const succeeded = await errorWithRetry(`处理课程: ${course.activityName}`, 3)
+      .shouldRetry(
+        (e) => !(e instanceof RiskControlError) && !(e instanceof AuthExpiredError),
+      )
       .retry(async () => {
-        await page.reload({ timeout: 60000 });
+        if (needsPage) {
+          await page.reload({ timeout: 60000, waitUntil: 'domcontentloaded' });
+        }
       })
       .failed((e) => {
         console.log(`执行出错: ${e}`);
+        const reason = e instanceof Error ? e.message : String(e);
+        // 类型层面无法完成的活动写入缓存，避免每轮重启重复消耗请求
+        if (reason.includes('仅支持接口标记已读') || reason.includes('无法通过回放')) {
+          markSkipped(course.activityId, reason);
+        }
+        if (e instanceof RiskControlError || e instanceof AuthExpiredError) {
+          fatalError = e;
+        }
 
         this.emitProgress({
           kind: 'courseError',
@@ -818,93 +1009,43 @@ class IMSRunner {
         });
       })
       .run(async () => {
-        await waitForSPALoaded(page);
+        if (needsPage) {
+          await waitForSPALoaded(page);
+          if (await this.checkRiskStatus(page)) {
+            throw new RiskControlError('页面检测到风控封禁提示，已停止执行');
+          }
+        }
         await processor.exec(page);
       });
 
-    await this.goBackToCourseList(page);
+    if (fatalError) {
+      throw fatalError;
+    }
 
-    this.emitProgress({
-      kind: 'courseDone',
-      groupTitle,
-      workerTag,
-      index,
-      total,
-      course: {
-        activityName: course.activityName,
-        type: course.type,
-        activityId: course.activityId,
-      },
-      ts: Date.now(),
-    });
+    // 仅在执行成功时才发射 courseDone，避免失败任务被 UI 同时计入完成和失败
+    if (succeeded) {
+      this.emitProgress({
+        kind: 'courseDone',
+        groupTitle,
+        workerTag,
+        index,
+        total,
+        course: {
+          activityName: course.activityName,
+          type: course.type,
+          activityId: course.activityId,
+        },
+        ts: Date.now(),
+      });
+    }
   }
 
-  // 构建活动 URL（直接导航，避免 DOM 依赖）
   private buildActivityUrl(course: CourseInfo): string {
     const baseUrl = Config.urls.course();
-    // 考试使用 full-screen#/exam/{id} 格式
     if (course.type === 'exam') {
       return `${baseUrl}/${course.courseId}/learning-activity/full-screen#/exam/${course.activityId}`;
     }
-    // 其他学习活动使用 learning-activity#/{id} 格式
-    return `${baseUrl}/${course.courseId}/learning-activity#/${course.activityId}`;
-  }
-
-  // 课程定位（保留以兼容其他可能的用途）
-  private getCourseLocator(page: Page, course: CourseInfo) {
-    let loc = page.locator(`#${course.moduleId}`);
-    if (course.syllabusId) loc = loc.locator(`#${course.syllabusId}`);
-    return loc
-      .locator(`#learning-activity-${course.activityId}`)
-      .getByText(course.activityName, { exact: true });
-  }
-
-  // 懒加载/虚拟滚动：滚动课程列表以让目标 activity 进入 DOM
-  private async ensureCourseVisibleInList(page: Page, course: CourseInfo) {
-    const activitySel = `#learning-activity-${course.activityId}`;
-
-    // 先回到顶部，避免在底部/中部导致滚动策略无效
-    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => void 0);
-
-    // 越靠后的课程越可能不在首屏；先粗略滚动到接近底部
-    const maxSteps = 10;
-    for (let step = 0; step < maxSteps; step++) {
-      if ((await page.locator(activitySel).count()) > 0) return;
-
-      await page
-        .evaluate(() => {
-          const dy = Math.max(window.innerHeight * 0.9, 900);
-          window.scrollBy(0, dy);
-        })
-        .catch(() => void 0);
-
-      // 给 SPA/渲染一点时间
-      await page.waitForTimeout(180).catch(() => void 0);
-
-      // 每隔几步尝试等待 SPA 稳定一次（避免一直在加载中）
-      if (step === 2 || step === 6) {
-        await waitForSPALoaded(page).catch(() => void 0);
-      }
-    }
-  }
-
-  // 检查锁定/未开始
-  private async isLockedOrUpcoming(t: Locator) {
-    if ((await t.getAttribute('class'))?.includes('locked')) {
-      console.log('🔒 课程锁定，跳过');
-      return true;
-    }
-    if (await t.locator('xpath=../*[contains(@class, "upcoming")]').count()) {
-      console.log('⏳ 课程未开始，跳过');
-      return true;
-    }
-    return false;
-  }
-
-  // 返回上一级页面（URL 直接导航模式下，此方法可选）
-  private async goBackToCourseList(_page: Page) {
-    // 使用 URL 直接导航后，不需要返回课程列表
-    // 保留此方法以兼容现有调用
+    return `${baseUrl}/${course.courseId}/learning-activity/full-screen#/${course.activityId}`;
   }
 }
 
@@ -915,10 +1056,18 @@ export const ims = {
       onProgress(listener: (e: RunnerProgressEvent) => void) {
         return runner.onProgress(listener);
       },
+      control(action: 'pause' | 'resume' | 'stop') {
+        return control(action);
+      },
       async start() {
-        return await runner
-          .start(await login(browser, config))
-          .catch(() => runner);
+        const page = await login(browser, config);
+        return await runner.start(page).catch((e) => {
+          if (e instanceof RiskControlError || e instanceof AuthExpiredError) {
+            throw e;
+          }
+          console.error('IMSRunner 运行异常:', e);
+          return runner;
+        });
       },
     };
   },

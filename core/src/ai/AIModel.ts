@@ -2,15 +2,22 @@ import OpenAI from 'openai';
 import 'dotenv/config';
 import { exit } from 'process';
 import chalk from 'chalk';
-import https from 'https';
+import { Agent, ProxyAgent } from 'undici';
 
 import { input } from '../utils.js';
 import { SubjectType } from '../api/Exam.js';
 import Config from '../config.js';
-import { sleep } from 'openai/core.js';
 import { format } from 'util';
 
 type ChatCompletionCreateParams = Parameters<OpenAI['chat']['completions']['create']>[0];
+
+const TEXT_SUBJECT_TYPES = new Set<SubjectType>([
+  'short_answer',
+  'fill_in_blank',
+  'cloze',
+  'matching',
+  'analysis',
+]);
 
 function indexToLabel(index: number): string {
   // 0 -> A, 1 -> B, ... 25 -> Z, 26 -> AA ...
@@ -50,24 +57,90 @@ function extractLabels(text: string): string[] {
     .replace(/答案：|答案:|答案/gi, ' ')
     .toUpperCase();
 
-  // 优先匹配以分隔符分隔的 token；其次匹配连续字母串(AC)并拆为单字母
-  const tokens = raw.match(/[A-Z]{1,3}/g) ?? [];
-  if (tokens.length === 0) return [];
+  return raw.match(/[A-Z]{1,3}/g) ?? [];
+}
 
-  const labels: string[] = [];
+function parseSingleOptionIndex(raw: string, optionCount: number): number {
+  const labels = extractLabels(raw);
+  if (labels.length === 0) {
+    throw new Error(`解析 AI 回答出错(未找到字母): ${raw}`);
+  }
+
+  let idx = labelToIndex(labels[0]);
+  // 容错：如果 idx 越界且 label 是连续字母串（如 AC），尝试拆为单字母并取第一个
+  if (idx >= optionCount && /^[A-Z]{2,3}$/.test(labels[0])) {
+    idx = labelToIndex(labels[0][0]);
+  }
+
+  if (!Number.isInteger(idx) || idx < 0 || idx >= optionCount) {
+    throw new Error(
+      `AI 回答序号超出范围: label=${labels[0]} idx=${idx} options=${optionCount} raw=${raw}`,
+    );
+  }
+  return idx;
+}
+
+function parseMultiOptionIndices(raw: string, optionCount: number): number[] {
+  const tokens = extractLabels(raw);
+  if (tokens.length === 0) {
+    throw new Error(`解析 AI 多选回答出错(未找到字母): ${raw}`);
+  }
+
+  const indices: number[] = [];
   for (const t of tokens) {
-    // 如果是连续单字母组合（如 AC），更像多选；拆开。
-    if (t.length > 1 && /^[A-Z]+$/.test(t)) {
-      // 对于 AA/AB 这种多字母标签，不能拆。
-      // 简单规则：若长度=2 且第二个字母不是分隔（这里已无分隔），无法判定。
-      // 我们认为：当 options 很多时，模型更可能返回 AA；当多选时更可能返回 AC。
-      // 这里先保留原样，后续解析时若 labelToIndex 越界再尝试拆分。
-      labels.push(t);
-    } else {
-      labels.push(t);
+    try {
+      const i = labelToIndex(t);
+      if (i >= 0 && i < optionCount) {
+        indices.push(i);
+      } else if (/^[A-Z]{2,3}$/.test(t)) {
+        for (const ch of t) {
+          const j = labelToIndex(ch);
+          if (j >= 0 && j < optionCount) indices.push(j);
+        }
+      }
+    } catch {
+      // ignore invalid token
     }
   }
-  return labels;
+
+  const uniq = Array.from(new Set(indices)).sort((a, b) => a - b);
+  if (uniq.length === 0) {
+    throw new Error(`AI 多选回答全部越界/无效: raw=${raw}`);
+  }
+  return uniq;
+}
+
+function cleanTextAnswer(raw: string): string {
+  return raw.replace(/^\s*(答案：|答案:|答案)\s*/i, '').trim();
+}
+
+/**
+ * 轻量异步速率限制器：
+ * 保证请求的启动间隔不高于设定 QPS，同时允许在途请求并发执行，
+ * 不会像旧的 #taskQueue 那样在异常时死锁，也不会因慢请求阻塞整批吞吐。
+ */
+class QpsRateLimiter {
+  private nextAllowedAt = 0;
+  private chain: Promise<void> = Promise.resolve();
+  private readonly minIntervalMs: number;
+
+  constructor(qps: number) {
+    const safeQps = Number.isFinite(qps) && qps > 0 ? qps : 1;
+    this.minIntervalMs = Math.ceil(1000 / safeQps);
+  }
+
+  acquire(): Promise<void> {
+    const ticket = this.chain.then(async () => {
+      const now = Date.now();
+      const waitMs = Math.max(0, this.nextAllowedAt - now);
+      if (waitMs > 0) {
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+      this.nextAllowedAt = Math.max(Date.now(), this.nextAllowedAt) + this.minIntervalMs;
+    });
+    this.chain = ticket.catch(() => void 0);
+    return ticket;
+  }
 }
 
 class AIModel {
@@ -99,46 +172,52 @@ class AIModel {
     this.#model = model;
 
     const timeoutMsRaw = Number(process.env._AI_TIMEOUT_MS ?? 60000);
-    // 最小 5s，避免误配为 0 或过小导致频繁误判超时
     this.#timeoutMs =
       Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0
         ? Math.max(5000, timeoutMsRaw)
         : 60000;
 
+    const dispatcher = proxy
+      ? new ProxyAgent({
+        uri: `http://${proxy.host}:${proxy.port}`,
+        requestTls: { rejectUnauthorized: false },
+        connections: 16,
+      })
+      : new Agent({
+        keepAliveTimeout: 30000,
+        connections: 16,
+      });
+
     this.#openai = new OpenAI({
       baseURL: api,
       apiKey: key,
-      // OpenAI SDK 支持 timeout；同时我们在调用层也会加 AbortController 兜底
       timeout: this.#timeoutMs,
-      httpAgent:
-        Config.proxy &&
-        new https.Agent({
-          host: proxy!.host,
-          port: proxy!.port,
-          rejectUnauthorized: false, // 忽略 SSL 证书验证
-        }),
-    })!;
-    this.#Qps = Qps;
+      fetchOptions: {
+        dispatcher,
+      } as any,
+    });
+    this.#Qps = Number.isFinite(Qps) && Qps > 0 ? Qps : 1;
+    this.#rateLimiter = new QpsRateLimiter(this.#Qps);
   }
 
   private async chatCreate(
     params: ChatCompletionCreateParams,
-    meta?: { purpose?: string; timeoutMs?: number },
+    meta?: { purpose?: string; timeoutMs?: number; attempt?: number },
   ): Promise<OpenAI.Chat.ChatCompletion> {
+    await this.#rateLimiter.acquire();
+
     const timeoutMs = meta?.timeoutMs ?? this.#timeoutMs;
     const purpose = meta?.purpose ? ` (${meta.purpose})` : '';
+    const attempt = meta?.attempt ?? 0;
 
     const controller = new AbortController();
     const t = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      // OpenAI SDK 的第二参数支持 request options（含 signal）。
-      // 为避免版本差异导致的类型问题，这里使用 any。
-      return await (this.#openai!.chat.completions.create as any)(params, {
+      return await (this.#openai.chat.completions.create as any)(params, {
         signal: controller.signal,
       });
     } catch (e: any) {
-      // 统一将 AbortError 提示为“超时”，让上层兜底更直观。
       const name = String(e?.name ?? '');
       const code = String(e?.code ?? '');
       const msg = String(e?.message ?? e ?? '');
@@ -148,6 +227,16 @@ class AIModel {
         /aborted|abort|canceled|cancelled/i.test(msg);
 
       if (aborted) {
+        if (attempt === 0) {
+          console.warn(
+            `AI 请求超时，加长超时后重试：${timeoutMs}ms → ${timeoutMs * 2}ms${purpose}`,
+          );
+          return await this.chatCreate(params, {
+            ...meta,
+            timeoutMs: timeoutMs * 2,
+            attempt: 1,
+          });
+        }
         throw new Error(`AI 请求超时：${timeoutMs}ms${purpose}`);
       }
       throw e;
@@ -158,11 +247,6 @@ class AIModel {
 
   /**
    * 询问题目, 获取AI的回答
-   *
-   * @param type 题目类型
-   * @param description 题目描述
-   * @param options 可选项
-   * @returns 返回可选项索引
    */
   async getResponse(
     type: SubjectType,
@@ -170,71 +254,26 @@ class AIModel {
     options: string[],
   ): Promise<number> {
     if (options.length < 2) {
-      console.error(chalk.red('意料之外的错误, 问题选项数量 < 2 ???'));
-      exit();
+      throw new Error(`问题选项数量不足 (< 2): options=${options.length}`);
     }
 
-    while (this.#taskQueue.length != 0) {
-      await this.#taskQueue[this.#taskQueue.length - 1];
-      await sleep(1000 / this.#Qps + 300);
-    }
-
-    console.assert(this.#openai, '意外错误 OpenAI 客户端为 null');
-
-    let content: OpenAI.Chat.ChatCompletion | null | undefined;
-
-    const strategies: Partial<
-      Record<
-        SubjectType,
-        (description: string, options: string[]) => Promise<typeof content>
-      >
-    > = {
-      single_selection: this.singleSelection,
-      true_or_false: this.trueOrFalse,
-    };
-
-    if (!strategies[type]) {
+    let content: OpenAI.Chat.ChatCompletion;
+    if (type === 'single_selection') {
+      content = await this.singleSelection(description, options);
+    } else if (type === 'true_or_false') {
+      content = await this.trueOrFalse(description, options);
+    } else {
       throw new Error(
         `AIModel.getResponse 仅支持单选/判断，当前类型=${type}；请改用 getMultiResponse / getTextResponse`,
       );
     }
 
-    const task = strategies[type]!.bind(this)(description, options);
-
-    this.#taskQueue.push(task);
-
-    content = await task;
-
-    this.#taskQueue.pop();
-
-    // 检查返回的 choices 是否为空
     if (!content || content.choices.length === 0) {
-      console.error(chalk.red('AI 意料之外的错误：没有返回任何答案'));
-      exit();
+      throw new Error('AI 没有返回任何答案 (choices 为空)');
     }
 
-    // 提取并解析 AI 返回的答案
     const responses = content.choices[0].message.content?.trim() ?? '';
-    const labels = extractLabels(responses);
-    if (labels.length === 0) {
-      throw new Error(`解析 AI 回答出错(未找到字母): ${responses}`);
-    }
-
-    // 取第一个 label 作为单选答案
-    let idx = labelToIndex(labels[0]);
-
-    // 容错：如果 idx 越界且 label 是连续字母串（如 AC），尝试拆为单字母并取第一个
-    if (idx >= options.length && /^[A-Z]{2,3}$/.test(labels[0])) {
-      idx = labelToIndex(labels[0][0]);
-    }
-
-    if (!Number.isInteger(idx) || idx < 0 || idx >= options.length) {
-      throw new Error(
-        `AI 回答序号超出范围: label=${labels[0]} idx=${idx} options=${options.length} raw=${responses}`,
-      );
-    }
-
-    return idx;
+    return parseSingleOptionIndex(responses, options.length);
   }
 
   /**
@@ -249,69 +288,22 @@ class AIModel {
       throw new Error(`getMultiResponse 仅用于 multiple_selection，当前=${type}`);
     }
     if (options.length < 2) {
-      console.error(chalk.red('意料之外的错误, 问题选项数量 < 2 ???'));
-      exit();
+      throw new Error(`问题选项数量不足 (< 2): options=${options.length}`);
     }
 
-    while (this.#taskQueue.length != 0) {
-      await this.#taskQueue[this.#taskQueue.length - 1];
-      await sleep(1000 / this.#Qps + 300);
-    }
-
-    const task = this.multipleSelection.bind(this)(description, options);
-    this.#taskQueue.push(task);
-    const content = await task;
-    this.#taskQueue.pop();
-
+    const content = await this.multipleSelection(description, options);
     const raw = content?.choices?.[0]?.message?.content?.trim() ?? '';
-    const tokens = extractLabels(raw);
-    if (tokens.length === 0) {
-      throw new Error(`解析 AI 多选回答出错(未找到字母): ${raw}`);
-    }
-
-    const indices: number[] = [];
-    for (const t of tokens) {
-      // 先尝试当作标签（A/AA），若越界且像 AC，拆成单字母
-      try {
-        const i = labelToIndex(t);
-        if (i >= 0 && i < options.length) indices.push(i);
-        else if (/^[A-Z]{2,3}$/.test(t)) {
-          for (const ch of t.split('')) {
-            const j = labelToIndex(ch);
-            if (j >= 0 && j < options.length) indices.push(j);
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    const uniq = Array.from(new Set(indices)).sort((a, b) => a - b);
-    if (uniq.length === 0) {
-      throw new Error(`AI 多选回答全部越界/无效: raw=${raw}`);
-    }
-    return uniq;
+    return parseMultiOptionIndices(raw, options.length);
   }
 
   /**
    * 简答题：返回答案文本。
    */
   async getTextResponse(description: string): Promise<string> {
-    while (this.#taskQueue.length != 0) {
-      await this.#taskQueue[this.#taskQueue.length - 1];
-      await sleep(1000 / this.#Qps + 300);
-    }
-
-    const task = this.shortAnswer.bind(this)(description);
-    this.#taskQueue.push(task);
-    const content = await task;
-    this.#taskQueue.pop();
-
+    const content = await this.shortAnswer(description);
     const raw = content?.choices?.[0]?.message?.content?.trim() ?? '';
     if (!raw) throw new Error('AI 简答题返回为空');
-
-    // 轻量清洗：去掉“答案：”前缀
-    return raw.replace(/^\s*(答案：|答案:|答案)\s*/i, '').trim();
+    return cleanTextAnswer(raw);
   }
 
   async trueOrFalse(description: string, options: string[]) {
@@ -321,7 +313,7 @@ class AIModel {
       options,
     );
 
-    const content: OpenAI.Chat.ChatCompletion = await this.chatCreate(
+    return await this.chatCreate(
       {
         messages: [
           { role: 'system', content: systemConstraint },
@@ -332,8 +324,6 @@ class AIModel {
       },
       { purpose: 'true_or_false' },
     );
-
-    return content;
   }
 
   async singleSelection(description: string, options: string[]) {
@@ -343,7 +333,7 @@ class AIModel {
       options,
     );
 
-    const content: OpenAI.Chat.ChatCompletion = await this.chatCreate(
+    return await this.chatCreate(
       {
         messages: [
           { role: 'system', content: systemConstraint },
@@ -354,8 +344,6 @@ class AIModel {
       },
       { purpose: 'single_selection' },
     );
-
-    return content;
   }
 
   private constraintTemplate(
@@ -374,40 +362,36 @@ class AIModel {
     description: string,
     options: string[],
   ) {
-    // 检测题目语言
     const isEnglish = /^[a-zA-Z0-9\s,.?!;:\-()"']+/.test(description.trim());
-    
+
     if (isEnglish) {
-      const questionContent = format(
+      return format(
         '%s\n%s\n%s\n%s\n%s',
         `Please answer the following ${type === '判断题' ? 'True/False question' : type === '选择题' ? 'multiple choice question' : type}:`,
         `Question: ${description}`,
         'Options:',
-        `${options
+        options
           .map((option, index) => `  ${indexToLabel(index)}. ${option}`)
-          .join('\n')}`,
+          .join('\n'),
         '\nReturn ONLY the letter of the correct answer (e.g., A or B).',
       );
-      return questionContent;
     }
-    
-    const questionContent = format(
+
+    return format(
       '%s\n%s\n%s\n%s\n%s',
       `请回答以下${type}：`,
       `题目：${description}`,
       '选项：',
-      `${options
+      options
         .map((option, index) => `  ${indexToLabel(index)}. ${option}`)
-        .join('\n')}`,
+        .join('\n'),
       '\n请仔细阅读题目和选项，只返回正确答案的字母（如 A 或 B）。',
     );
-    return questionContent;
   }
 
   private systemConstraintTemplate(type: string, options: string[]) {
     const validLabels = options.map((_, i) => indexToLabel(i)).join(', ');
-    const systemConstraint = `你是一个专业的答题助手。你将回答${type}。\n\n重要规则：\n1. 仔细理解题目要求\n2. 认真分析每个选项\n3. 只返回正确答案的字母（可选：${validLabels}）\n4. 不要返回任何解释、序号或其他内容\n5. 如果题目是英文，请用英文理解；如果是中文，请用中文理解\n\n示例输出格式：A（或 B、C 等）`;
-    return systemConstraint;
+    return `你是一个专业的答题助手。你将回答${type}。\n\n重要规则：\n1. 仔细理解题目要求\n2. 认真分析每个选项\n3. 只返回正确答案的字母（可选：${validLabels}）\n4. 不要返回任何解释、序号或其他内容\n5. 如果题目是英文，请用英文理解；如果是中文，请用中文理解\n\n示例输出格式：A（或 B、C 等）`;
   }
 
   async multipleSelection(description: string, options: string[]) {
@@ -417,7 +401,7 @@ class AIModel {
       options,
     );
 
-    const content: OpenAI.Chat.ChatCompletion = await this.chatCreate(
+    return await this.chatCreate(
       {
         messages: [
           { role: 'system', content: systemConstraint },
@@ -432,24 +416,20 @@ class AIModel {
       },
       { purpose: 'multiple_selection' },
     );
-
-    return content;
   }
 
   async shortAnswer(description: string) {
-    // 检测题目语言，决定回答语言
     const isEnglish = /^[a-zA-Z0-9\s,.?!;:\-()"']+$/.test(description.trim());
-    const language = isEnglish ? 'English' : '中文';
-    
+
     const systemConstraint = isEnglish
       ? 'You are answering a short answer question. Provide a concise, direct answer in English (1-3 sentences). Do not include explanations or formatting.'
       : '你将回答简答题。请用中文给出简洁、直接的答案（1-3句话），不要输出多余解释或格式。';
-    
+
     const userPrompt = isEnglish
       ? `Question: ${description}\n\nPlease answer in English with 1-3 complete sentences. Focus on directly answering the question.`
       : `题目：${description}\n\n请用中文简洁回答，1-3句话，直接回答问题本身。`;
 
-    const content: OpenAI.Chat.ChatCompletion = await this.chatCreate(
+    return await this.chatCreate(
       {
         messages: [
           { role: 'system', content: systemConstraint },
@@ -459,13 +439,10 @@ class AIModel {
       },
       { purpose: 'short_answer' },
     );
-    return content;
   }
 
   /**
-   * 批量请求 AI 答案（按 QPS 分批并发）
-   * @param requests 请求列表，每个包含 id、type、description、options
-   * @returns 结果映射 Map<id, 答案索引数组 | 文本>
+   * 批量请求 AI 答案（基于滑动窗口 QPS 限流 + 并发工作池，避免慢请求卡住整批）
    */
   async batchRequest<T extends string | number>(
     requests: Array<{
@@ -476,127 +453,79 @@ class AIModel {
     }>,
   ): Promise<Map<T, { indices?: number[]; text?: string }>> {
     const results = new Map<T, { indices?: number[]; text?: string }>();
-    const qps = this.#Qps;
+    if (requests.length === 0) return results;
 
-    // 按 QPS 分批
-    const batches: typeof requests[] = [];
-    for (let i = 0; i < requests.length; i += qps) {
-      batches.push(requests.slice(i, i + qps));
-    }
+    const qps = this.#Qps;
+    // 允许适量在途并发（受 chatCreate 内部 QpsRateLimiter 严格控制发送速率）
+    const workerCount = Math.min(
+      requests.length,
+      Math.max(2, Math.min(10, Math.ceil(qps) * 2)),
+    );
 
     console.log(
       chalk.cyan(
-        `[AI批量] 共 ${requests.length} 个请求，分 ${batches.length} 批，QPS=${qps}`,
+        `[AI批量] 共 ${requests.length} 个请求，并发池=${workerCount}，QPS=${qps}`,
       ),
     );
 
-    for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
-      const batch = batches[batchIdx];
-      console.log(
-        chalk.gray(`  批次 ${batchIdx + 1}/${batches.length}: ${batch.length} 个请求`),
-      );
+    let nextIndex = 0;
 
-      // 并发执行当前批次
-      const batchPromises = batch.map(async (req) => {
-        try {
-          // 文本类题型：简答、填空、完形填空、匹配、分析
-          if (req.type === 'short_answer' || req.type === 'fill_in_blank' || 
-              req.type === 'cloze' || req.type === 'matching' || req.type === 'analysis') {
-            const content = await this.shortAnswer(req.description);
-            const raw = content?.choices?.[0]?.message?.content?.trim() ?? '';
-            const text = raw.replace(/^\s*(答案：|答案:|答案)\s*/i, '').trim();
-            return { id: req.id, result: { text } };
-          } else if (req.type === 'multiple_selection') {
-            const content = await this.multipleSelection(
-              req.description,
-              req.options,
+    const executeOne = async (req: (typeof requests)[number]) => {
+      try {
+        if (TEXT_SUBJECT_TYPES.has(req.type)) {
+          const content = await this.shortAnswer(req.description);
+          const raw = content?.choices?.[0]?.message?.content?.trim() ?? '';
+          return { text: cleanTextAnswer(raw) };
+        }
+
+        if (req.type === 'multiple_selection') {
+          const content = await this.multipleSelection(req.description, req.options);
+          const raw = content?.choices?.[0]?.message?.content?.trim() ?? '';
+          try {
+            return { indices: parseMultiOptionIndices(raw, req.options.length) };
+          } catch {
+            const fallback = req.options.length > 1 ? [0, 1] : [0];
+            console.warn(
+              chalk.yellow(`  [AI批量] 多选题 ${req.id} 解析失败，使用兜底: raw=${raw}`),
             );
-            const raw = content?.choices?.[0]?.message?.content?.trim() ?? '';
-            const tokens = extractLabels(raw);
-            const indices: number[] = [];
-            for (const t of tokens) {
-              try {
-                const i = labelToIndex(t);
-                if (i >= 0 && i < req.options.length) indices.push(i);
-                else if (/^[A-Z]{2,3}$/.test(t)) {
-                  for (const ch of t.split('')) {
-                    const j = labelToIndex(ch);
-                    if (j >= 0 && j < req.options.length) indices.push(j);
-                  }
-                }
-              } catch {
-                // ignore
-              }
-            }
-            const uniq = Array.from(new Set(indices)).sort((a, b) => a - b);
-            // 如果解析失败，随机选择前两个选项作为兜底
-            if (uniq.length === 0) {
-              const fallback = [0];
-              if (req.options.length > 1) fallback.push(1);
-              console.warn(chalk.yellow(`  [AI批量] 多选题 ${req.id} 解析失败，使用兜底: raw=${raw}`));
-              return { id: req.id, result: { indices: fallback } };
-            }
-            return { id: req.id, result: { indices: uniq } };
-          } else {
-            // single_selection / true_or_false
-            const strategies: Partial<
-              Record<
-                SubjectType,
-                (
-                  description: string,
-                  options: string[],
-                ) => Promise<OpenAI.Chat.ChatCompletion | null | undefined>
-              >
-            > = {
-              single_selection: this.singleSelection.bind(this),
-              true_or_false: this.trueOrFalse.bind(this),
-            };
-
-            const strategy = strategies[req.type];
-            if (!strategy) {
-              throw new Error(`不支持的批量请求类型: ${req.type}`);
-            }
-
-            const content = await strategy(req.description, req.options);
-            const raw = content?.choices?.[0]?.message?.content?.trim() ?? '';
-            const labels = extractLabels(raw);
-            let idx = labels.length ? labelToIndex(labels[0]) : 0;
-
-            // 容错
-            if (idx >= req.options.length && /^[A-Z]{2,3}$/.test(labels[0])) {
-              idx = labelToIndex(labels[0][0]);
-            }
-            if (idx < 0 || idx >= req.options.length) idx = 0;
-
-            return { id: req.id, result: { indices: [idx] } };
+            return { indices: fallback };
           }
-        } catch (e) {
-          console.warn(chalk.yellow(`  [AI批量] 请求 ${req.id} 失败:`, String(e)));
-          // 返回默认值 - 文本类题型返回文本，选择类题型返回索引
-          const textTypes = ['short_answer', 'fill_in_blank', 'cloze', 'matching', 'analysis'];
-          if (textTypes.includes(req.type)) {
-            return { id: req.id, result: { text: '无法获取答案' } };
+        }
+
+        if (req.type === 'single_selection' || req.type === 'true_or_false') {
+          const content =
+            req.type === 'single_selection'
+              ? await this.singleSelection(req.description, req.options)
+              : await this.trueOrFalse(req.description, req.options);
+          const raw = content?.choices?.[0]?.message?.content?.trim() ?? '';
+          try {
+            return { indices: [parseSingleOptionIndex(raw, req.options.length)] };
+          } catch {
+            return { indices: [0] };
           }
-          return { id: req.id, result: { indices: [0] } };
         }
-      });
 
-      const batchResults = await Promise.allSettled(batchPromises);
-
-      for (const promiseResult of batchResults) {
-        if (promiseResult.status === 'fulfilled') {
-          const { id, result } = promiseResult.value;
-          results.set(id, result);
-        } else {
-          console.error(chalk.red(`  [AI批量] 请求失败: ${promiseResult.reason}`));
+        throw new Error(`不支持的批量请求类型: ${req.type}`);
+      } catch (e) {
+        console.warn(chalk.yellow(`  [AI批量] 请求 ${req.id} 失败:`, String(e)));
+        if (TEXT_SUBJECT_TYPES.has(req.type)) {
+          return { text: '无法获取答案' };
         }
+        return { indices: [0] };
       }
+    };
 
-      // 批次间等待，避免超 QPS（除最后一批）
-      if (batchIdx < batches.length - 1) {
-        await sleep(1000);
-      }
-    }
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const idx = nextIndex++;
+          if (idx >= requests.length) return;
+          const req = requests[idx];
+          const res = await executeOne(req);
+          results.set(req.id, res);
+        }
+      }),
+    );
 
     console.log(chalk.cyan(`[AI批量] 全部完成，共 ${results.size} 个结果`));
     return results;
@@ -610,7 +539,7 @@ class AIModel {
   #openai: OpenAI;
   #Qps: number;
   #timeoutMs: number;
-  #taskQueue: Array<Promise<any>> = [];
+  #rateLimiter: QpsRateLimiter;
 
   static instance?: AIModel;
 }
@@ -627,6 +556,6 @@ export function letter2Num(c: Letter): Num {
   return (c.charCodeAt(0) - 'A'.charCodeAt(0)) as Num;
 }
 
-export { indexToLabel, labelToIndex };
+export { indexToLabel, labelToIndex, QpsRateLimiter };
 
 export default AIModel;

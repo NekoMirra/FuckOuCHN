@@ -1,34 +1,36 @@
-import { Page } from 'playwright';
+import type { Page } from 'playwright';
 import ProgressBar from 'progress';
-import { CourseType, Processor } from '../processor.js';
+import type { CourseType, Processor } from '../processor.js';
+import type { CourseInfo } from '../search.js';
 import { waitForSPALoaded } from '../../utils.js';
+import CourseApi from '../../api/course.js';
 import Config from '../../config.js';
 
 export default class PageProc implements Processor {
   name: CourseType = 'page';
 
-  async exec(page: Page) {
-    await page.waitForTimeout(200);
+  async apiExec(info: CourseInfo): Promise<boolean> {
+    return await CourseApi.completeActivityByApi(info);
+  }
 
-    // 先尝试检测视频，不依赖full-screen-mode-content
+  async exec(page: Page) {
+    // 先尝试检测视频，不依赖 full-screen-mode-content
     const hasVideo = await this.detectAndPlayVideo(page);
     if (hasVideo) {
       console.log('📺 页面包含视频，已按倍速播放完成');
       return;
     }
 
-    // 没有视频，尝试按PDF/阅读逻辑处理
+    // 没有视频，尝试按 PDF/阅读逻辑处理
     const rightScreen = page.locator('div.full-screen-mode-content');
 
-    // 等待元素可见，如果超时则跳过
     try {
-      await rightScreen.waitFor({ state: 'visible', timeout: 15000 });
+      await rightScreen.waitFor({ state: 'visible', timeout: 10000 });
     } catch {
       console.warn('PageProc: 未找到可处理的内容，跳过');
       return;
     }
 
-    // 没有视频，按原来的 PDF/阅读逻辑处理
     let scrollH = await rightScreen.evaluate((element) => {
       element.scrollTo({
         left: 0,
@@ -40,15 +42,18 @@ export default class PageProc implements Processor {
 
     console.log(`scroll to ${scrollH}`);
 
-    await waitForSPALoaded(page);
+    // 仅在确实存在 #previewContentInIframe 时才等待并滚动，避免普通文本页白等 7 秒
+    const iframeCount = await page.locator('#previewContentInIframe').count();
+    if (iframeCount === 0) return;
+
+    await waitForSPALoaded(page, 5000);
 
     const iframeHtml = page
       .frameLocator('#previewContentInIframe')
       .locator('html');
     try {
-      await iframeHtml.waitFor({ state: 'visible', timeout: 7000 });
+      await iframeHtml.waitFor({ state: 'visible', timeout: 3000 });
     } catch {
-      // console.warn("not pdf or other? (can't find anything)");
       return;
     }
 
@@ -66,33 +71,35 @@ export default class PageProc implements Processor {
 
   /**
    * 检测页面是否有视频，如果有则按倍速播放完成
-   * @returns 是否检测到并播放了视频
    */
   private async detectAndPlayVideo(page: Page): Promise<boolean> {
-    // 检测主页面和 iframe 中的视频
     const videoCount = await page.locator('video').count();
     let iframeVideoCount = 0;
 
-    try {
-      const iframe = page.frameLocator('#previewContentInIframe');
-      iframeVideoCount = await iframe.locator('video').count();
-    } catch {
-      // iframe 不存在，忽略
+    if (videoCount === 0 && (await page.locator('#previewContentInIframe').count()) > 0) {
+      try {
+        iframeVideoCount = await page
+          .frameLocator('#previewContentInIframe')
+          .locator('video')
+          .count();
+      } catch {
+        // iframe 不存在或跨域不可访问
+      }
     }
 
     if (videoCount === 0 && iframeVideoCount === 0) {
       return false;
     }
 
-    console.log(`🎬 检测到视频元素 (主页面: ${videoCount}, iframe: ${iframeVideoCount})`);
+    console.log(
+      `🎬 检测到视频元素 (主页面: ${videoCount}, iframe: ${iframeVideoCount})`,
+    );
 
-    // 确定视频所在位置
-    const videoInIframe = iframeVideoCount > 0;
-    const videoLocator = videoInIframe
-      ? page.frameLocator('#previewContentInIframe').locator('video').first()
-      : page.locator('video').first();
+    const videoLocator =
+      iframeVideoCount > 0
+        ? page.frameLocator('#previewContentInIframe').locator('video').first()
+        : page.locator('video').first();
 
-    // 等待视频元素可见
     try {
       await videoLocator.waitFor({ state: 'visible', timeout: 10000 });
     } catch {
@@ -100,25 +107,19 @@ export default class PageProc implements Processor {
       return false;
     }
 
-    // 设置播放倍速并播放
     const playRate = Config.playRate;
     console.log(`⚡ 设置播放倍速: ${playRate}x`);
 
-    // 简化播放逻辑：直接设置倍速、静音并播放
-    await videoLocator.evaluate(
-      (video, rate) => {
-        const v = video as HTMLVideoElement;
-        v.playbackRate = rate;
-        v.muted = true;
-        v.play().catch(() => console.warn('播放失败'));
-      },
-      playRate
-    );
+    // 合并设置倍速、播放和读取时长为单次 evaluate，减少 CDP 往返
+    const duration = await videoLocator.evaluate((video, rate) => {
+      const v = video as HTMLVideoElement;
+      v.playbackRate = rate;
+      v.muted = true;
+      v.play().catch(() => void 0);
+      return Number.isFinite(v.duration) ? v.duration : 0;
+    }, playRate);
 
-    // 获取视频时长
-    const duration = await videoLocator.evaluate((video) => (video as HTMLVideoElement).duration);
-
-    if (!duration || isNaN(duration) || duration <= 0) {
+    if (!duration || duration <= 0) {
       console.warn('⚠️ 无法获取视频时长，等待固定时间');
       await page.waitForTimeout(5000);
       return true;
@@ -133,45 +134,45 @@ export default class PageProc implements Processor {
       clear: true,
     });
 
-    // 监控播放进度
+    // 单一非重叠轮询循环（修复原先 locator.evaluate({ timeout: 0 }) 参数位错误导致 30s 提前超时 & 定时器重复轮询）
+    const maxWaitMs = Math.max(
+      60000,
+      Math.ceil((duration / Math.max(1, playRate)) * 1000 * 3) + 30000,
+    );
+    const startedAt = Date.now();
     let lastTime = 0;
-    const checkInterval = setInterval(async () => {
-      try {
-        const currentTime = await videoLocator.evaluate((video) => (video as HTMLVideoElement).currentTime);
-        const tick = Math.floor(currentTime) - lastTime;
-        if (tick > 0) {
-          progress.tick(tick);
-          lastTime = Math.floor(currentTime);
-        }
-      } catch {
-        // 忽略错误
-      }
-    }, 1000);
 
-    // 等待视频播放结束
     try {
-      await videoLocator.evaluate(
-        (video) => {
-          const v = video as HTMLVideoElement;
-          return new Promise<void>((resolve) => {
-            const checkEnd = () => {
-              if (v.ended || v.currentTime >= v.duration - 0.5) {
-                resolve();
-              } else {
-                setTimeout(checkEnd, 1000);
-              }
+      while (Date.now() - startedAt < maxWaitMs) {
+        const snap = await videoLocator
+          .evaluate((video) => {
+            const v = video as HTMLVideoElement;
+            return {
+              cur: Number.isFinite(v.currentTime) ? v.currentTime : 0,
+              dur: Number.isFinite(v.duration) ? v.duration : 0,
+              ended: !!v.ended,
             };
-            checkEnd();
-          });
-        },
-        { timeout: 0 }
-      );
-    } catch {
-      console.warn('⚠️ 等待视频播放超时');
+          })
+          .catch(() => null);
+
+        if (!snap) break;
+
+        const curSec = Math.floor(snap.cur);
+        if (curSec > lastTime) {
+          progress.tick(curSec - lastTime);
+          lastTime = curSec;
+        }
+
+        if (snap.ended || (snap.dur > 0 && snap.cur >= snap.dur - 0.5)) {
+          break;
+        }
+
+        await page.waitForTimeout(1000);
+      }
+    } finally {
+      progress.terminate();
     }
 
-    clearInterval(checkInterval);
-    progress.terminate();
     return true;
   }
 }

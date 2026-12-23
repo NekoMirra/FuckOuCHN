@@ -1,462 +1,603 @@
-import { expect } from '@playwright/test';
-import { Page } from 'playwright';
+import type { Frame, Page } from 'playwright';
 import ProgressBar from 'progress';
-import { CourseType, Processor } from '../processor.js';
-import { waitForSPALoaded } from '../../utils.js';
+import type { CourseType, Processor } from '../processor.js';
+import type { CourseInfo } from '../search.js';
 import Config from '../../config.js';
+import CourseApi from '../../api/course.js';
+import { RiskControlError } from '../../api/axiosInstance.js';
+import { extractActivityIdsFromUrl } from '../../utils.js';
+
+// 缓存可用的 activitiesRead 路径模式，避免每个视频都先触发一次 404
+let preferredReadMode: 'learning_activity' | 'typed' | 'generic' | null = null;
+
+type MediaSnapshot = {
+  exists: boolean;
+  cur: number;
+  dur: number;
+  paused: boolean;
+  ready: number;
+  ended: boolean;
+  cssPlaying: boolean;
+};
+
+type MediaTarget = {
+  frame: Frame;
+  mediaType: 'video' | 'audio';
+};
+
+type ActivityDetailShape = {
+  duration?: number;
+  uploads?: Array<{
+    duration?: number;
+    audio?: { duration?: number } | null;
+    videos?: Array<{ duration?: number }>;
+  }> | null;
+};
 
 export default class OnlineVideoProc implements Processor {
   name: CourseType = 'online_video';
 
-  async exec(page: Page) {
-    await waitForSPALoaded(page);
+  /**
+   * 供子类（如 SlideProc）检测页面主框架或 iframe 中是否存在可播放媒体。
+   */
+  protected async hasPlayableMedia(page: Page): Promise<boolean> {
+    return (await this.detectMediaTarget(page)) !== null;
+  }
 
-    const mediaType = await this.detectMediaType(page);
-    if (!mediaType) {
+  async exec(page: Page) {
+    const { activityId, courseId } = extractActivityIdsFromUrl(page.url());
+
+    // 播放器依赖真实用户手势才能起播，自动化环境下会一直卡在暂停态；
+    // 站点按接口记录的观看区间判定完成度，优先直接上报并校验
+    if (activityId && (await this.completeByApi(activityId, courseId))) {
+      console.log('✅ 已通过接口完成视频进度上报');
+      return;
+    }
+
+    const target = await this.detectMediaTarget(page);
+    if (!target) {
       console.warn('❌ 未检测到音视频元素，跳过');
       return;
     }
 
+    const { frame, mediaType } = target;
     console.log('✅ 检测到媒体类型:', mediaType);
 
-    await this.setPlaybackRate(page, mediaType);
-    const [start, end] = await this.getMediaTime(page, mediaType);
+    await this.setPlaybackRate(frame, mediaType);
+    const [start, end] = await this.getMediaTime(frame, mediaType);
 
-    if (start === end && end !== '00:00') return;
-
-    await this.preparePlayback(page, mediaType);
+    const startSeconds = this.timeStringToNumber(start);
     const totalSeconds = this.timeStringToNumber(end);
-    const progress = this.createProgress(
-      this.timeStringToNumber(start),
-      totalSeconds,
-    );
-
-    // 启动视频状态监控与进度条更新
-    const cleanupFns = [
-      this.monitorPlayback(page),
-      this.trackProgress(page, progress, mediaType, end),
-    ];
-
-    // 等待播放结束
-    await this.waitForPlaybackEnd(page, mediaType);
-
-    // 清理
-    cleanupFns.forEach((fn) => fn());
-
-    // 标记为已阅读（尝试触发后端完成状态）并校验后端记录
-    try {
-      // 尝试从 URL/hash 中提取 activityId 与 courseId
-      const info = await page.evaluate(() => {
-        const h = location.hash || location.href;
-        const aidMatch = (h.match(/#\/(\d+)$/) || h.match(/\/(\d+)(?:$|\/)/));
-        const cidMatch = location.pathname.match(/course\/(\d+)/);
-        return {
-          activityId: aidMatch ? Number(aidMatch[1]) : null,
-          courseId: cidMatch ? Number(cidMatch[1]) : null,
-        };
-      });
-
-      const activityId = info.activityId;
-      const courseId = info.courseId;
-
-      if (activityId) {
-        // 动态导入以避免循环依赖问题
-        const CourseApi = await import('../../api/course.js');
-        let readCalled = false;
-        const triedTypes = ['learning_activity', 'online_video'];
-        for (const t of triedTypes) {
-          try {
-            await CourseApi.default.activitiesRead(t as any, activityId);
-            console.log(`✅ 已通知后端活动已阅读: ${activityId} (type=${t})`);
-            readCalled = true;
-            break;
-          } catch (err: any) {
-            const msg = (err as any)?.message ?? String(err);
-            if (msg.includes('404')) {
-              console.warn(`⚠️ activitiesRead ${t} 404 - 尝试下一个类型`);
-              continue; // 尝试下一个类型
-            }
-            console.warn('⚠️ activitiesRead 调用失败:', msg);
-          }
-        }
-
-        if (!readCalled) {
-          console.warn('⚠️ 所有 activitiesRead 类型尝试均失败，后端可能不支持此接口或需不同参数');
-        }
-
-        // 根据配置决定是否严格等待后端确认
-        if (courseId && Config.features.strictCompletionCheck) {
-          const maxChecks = 6; // 6 次，每次 5s，总共 30s
-          let confirmed = false;
-          for (let i = 0; i < maxChecks; i++) {
-            try {
-              const reads = await CourseApi.default.getActivityReadsForUser(courseId);
-              const found = reads.find((r: any) => r.activity_id === activityId && r.completeness === 'full');
-              if (found) {
-                confirmed = true;
-                console.log(`✅ 后端确认活动已完成: ${activityId}`);
-                break;
-              }
-            } catch (e) {
-              // 忽略单次错误，继续重试
-            }
-            await page.waitForTimeout(5000);
-          }
-
-          if (!confirmed) {
-            console.warn(`⚠️ 后端未在超时时间内确认活动 ${activityId} 已完成，遵循 strictCompletionCheck=true 将在继续前再等待 10s 并重试一次`);
-            await page.waitForTimeout(10000);
-            try {
-              const reads = await CourseApi.default.getActivityReadsForUser(courseId);
-              const found = reads.find((r: any) => r.activity_id === activityId && r.completeness === 'full');
-              if (found) {
-                console.log(`✅ 后端延迟确认活动已完成: ${activityId}`);
-                confirmed = true;
-              }
-            } catch {
-              /* ignore */
-            }
-
-            if (!confirmed) {
-              console.warn('⚠️ 严格完成确认未通过，继续执行会中止 (strictCompletionCheck=true)');
-              throw new Error(`活动 ${activityId} 未被后端确认完成`);
-            }
-          }
-        } else if (!courseId) {
-          console.warn('⚠️ 无法解析 courseId，无法向后端确认完成状态');
-        } else {
-          // 非严格模式：不等待后端确认，已结束即可继续
-          if (!readCalled) {
-            console.warn('⚠️ 非严格模式，已结束但未能通知后端完成（activitiesRead 调用失败），将继续下一活动');
-          } else {
-            console.log('ℹ️ 非严格模式，已调用 activitiesRead，继续下一活动（不等待后端确认）');
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('⚠️ 标记/确认活动已读失败:', (err as any)?.message ?? String(err));
-      if (Config.features.strictCompletionCheck) throw err; // 严格模式下抛出错误
+    if (totalSeconds > 0 && startSeconds >= totalSeconds - 1) {
+      console.log('ℹ️ 视频已播放至末尾，跳过播放阶段');
+      await this.notifyAndVerifyCompletion(page, totalSeconds);
+      return;
     }
+
+    await this.preparePlayback(frame, mediaType);
+    const progress =
+      totalSeconds > 0 ? this.createProgress(startSeconds, totalSeconds) : null;
+
+    let finalDuration = totalSeconds;
+    try {
+      finalDuration = await this.watchUntilPlaybackEnd(
+        page,
+        frame,
+        mediaType,
+        progress,
+        startSeconds,
+        end,
+      );
+    } finally {
+      progress?.terminate();
+    }
+
+    await this.notifyAndVerifyCompletion(page, finalDuration);
 
     console.log('✅ 播放完毕');
   }
 
-  // -------------------------------
-  // 🧩 工具方法区域
-  // -------------------------------
-
-  private async detectMediaType(page: Page): Promise<'video' | 'audio' | ''> {
-    if (await page.locator('video').count()) {
-      await this.showVideoControls(page);
-      return 'video';
+  private async completeByApi(
+    activityId: number,
+    courseId: number | null,
+  ): Promise<boolean> {
+    let duration = 0;
+    try {
+      const raw: unknown = await CourseApi.getActivityDetail(activityId);
+      const detail = raw as ActivityDetailShape | null;
+      duration = this.resolveDuration(detail);
+    } catch (e) {
+      // 详情接口对部分活动返回 403，仍可用通用已读端点上报，不因取不到时长就放弃
+      if (e instanceof RiskControlError) throw e;
+      console.warn('⚠️ 获取活动详情失败，改用通用已读上报:', (e as Error).message);
     }
-    if (await page.locator('audio').count()) {
-      return 'audio';
+    try {
+      // 已读接口 201 即代表后端置为 full（CDP 抓包实证）；严格模式由 reportAndVerify 内部回读确认
+      return await this.reportAndVerify(activityId, courseId, duration);
+    } catch (e) {
+      // 风控拦截必须冒泡到运行入口停机，回退页面只会继续撞墙
+      if (e instanceof RiskControlError) throw e;
+      console.warn('⚠️ 接口上报视频进度失败，回退页面播放:', (e as Error).message);
+      return false;
     }
-    return '';
   }
 
-  private async showVideoControls(page: Page) {
+  /** 纯接口完成视频活动，失败返回 false 由调用方回退页面播放。 */
+  async apiExec(info: CourseInfo): Promise<boolean> {
+    const done = await this.completeByApi(info.activityId, info.courseId);
+    if (done) console.log(`✅ 已通过接口完成视频: ${info.activityName}`);
+    return done;
+  }
+
+  private resolveDuration(detail: any): number {
+    let max = 0;
+    const consider = (value: unknown) => {
+      const num = Number(value);
+      if (Number.isFinite(num) && num > max) max = num;
+    };
+
+    consider(detail?.duration);
+    for (const upload of detail?.uploads ?? []) {
+      consider(upload?.duration);
+      consider(upload?.audio?.duration);
+      for (const video of upload?.videos ?? []) consider(video?.duration);
+    }
+    return max;
+  }
+
+  // -------------------------------
+  // 🧩 核心统一轮询监控
+  // -------------------------------
+
+  private async readMediaSnapshot(
+    frame: Frame,
+    mediaType: 'video' | 'audio',
+    enforceRate: number,
+  ): Promise<MediaSnapshot> {
+    return await frame.evaluate(
+      ({ type, rate }) => {
+        const el =
+          (document.querySelector(type) as HTMLMediaElement | null) ??
+          (document.querySelector('video, audio') as HTMLMediaElement | null);
+        if (!el) {
+          return {
+            exists: false,
+            cur: 0,
+            dur: 0,
+            paused: true,
+            ready: 0,
+            ended: false,
+            cssPlaying: false,
+          };
+        }
+
+        // 若播放器在切清晰度/缓冲后重置了倍速，及时重新应用安全倍速
+        const clampedRate = Math.min(16, Math.max(0.5, rate));
+        if (Math.abs(el.playbackRate - clampedRate) > 0.05) {
+          try {
+            el.playbackRate = clampedRate;
+          } catch {
+            // ignore unsupported rate
+          }
+        }
+        if (!el.muted) el.muted = true;
+
+        const container = el.closest('.mvp-replay-player, .player, .video-player');
+        const cls = container?.className ?? '';
+        const cssPlaying = cls.includes('playing') || cls.includes('is-playing');
+        return {
+          exists: true,
+          cur: Number.isFinite(el.currentTime) ? el.currentTime : 0,
+          dur: Number.isFinite(el.duration) ? el.duration : 0,
+          paused: el.paused,
+          ready: el.readyState,
+          ended: !!el.ended,
+          cssPlaying,
+        };
+      },
+      { type: mediaType, rate: enforceRate },
+    );
+  }
+
+  private async watchUntilPlaybackEnd(
+    page: Page,
+    frame: Frame,
+    mediaType: 'video' | 'audio',
+    progress: ProgressBar | null,
+    initialSec: number,
+    endLabel: string,
+  ): Promise<number> {
+    let activeFrame = frame;
+    const rate = Math.min(16, Math.max(0.5, Config.playRate));
+
+    // 阶段 1：等待开始播放（最长 2 分钟）
+    const startTimeoutMs = 120000;
+    const startAt = Date.now();
+    let started = false;
+    let lastKnownDur = this.timeStringToNumber(endLabel);
+
+    while (Date.now() - startAt < startTimeoutMs) {
+      try {
+        const snap = await this.readMediaSnapshot(activeFrame, mediaType, rate);
+        if (snap.dur > 0) lastKnownDur = snap.dur;
+        if (snap.ended) return lastKnownDur;
+        if (snap.exists && ((snap.cur > 0 && !snap.paused) || snap.cssPlaying)) {
+          started = true;
+          break;
+        }
+      } catch {
+        // ignore transient evaluation errors
+      }
+      await page.waitForTimeout(500);
+    }
+
+    if (!started) {
+      console.warn('⚠️ 等待视频开始播放超时（2 分钟），将启用基于进度的恢复与监控');
+    }
+
+    // 阶段 2：单一非重叠循环处理进度更新、卡顿恢复与结束确认
+    const maxConfirmWaitMs = 5 * 60 * 1000;
+    const confirmStart = Date.now();
+
+    let prevSec = initialSec;
+    let lastMonitorSec = -1;
+    let stableTicks = 0;
+    let consecutiveConfirm = 0;
+
+    while (Date.now() - confirmStart < maxConfirmWaitMs) {
+      try {
+        const snap = await this.readMediaSnapshot(activeFrame, mediaType, rate);
+        if (snap.dur > 0) lastKnownDur = snap.dur;
+
+        const curSec = Math.floor(snap.cur);
+        if (progress && curSec > prevSec) {
+          progress.tick(curSec - prevSec, {
+            tcur: this.timeNumberToString(curSec),
+            tend: endLabel,
+          });
+          prevSec = curSec;
+        }
+
+        if (snap.ended) {
+          console.log(
+            `✅ 媒体 ended 标志为 true，立即结束: cur=${snap.cur.toFixed(1)} dur=${snap.dur.toFixed(1)}`,
+          );
+          return lastKnownDur;
+        }
+
+        const isNearEnd = snap.dur > 0 && snap.cur >= Math.max(0, snap.dur - 1);
+        const isPlayable = !snap.paused && snap.ready >= 3;
+
+        if (isNearEnd && isPlayable) {
+          consecutiveConfirm++;
+          if (consecutiveConfirm >= 2) {
+            console.log(
+              `✅ 播放结束确认: cur=${snap.cur.toFixed(1)} dur=${snap.dur.toFixed(1)} ready=${snap.ready}`,
+            );
+            return lastKnownDur;
+          }
+        } else {
+          consecutiveConfirm = 0;
+        }
+
+        if (curSec === lastMonitorSec && curSec >= 0) {
+          stableTicks++;
+        } else {
+          stableTicks = 0;
+        }
+        lastMonitorSec = curSec;
+
+        if (stableTicks >= 5 && stableTicks % 5 === 0 && (snap.paused || snap.ready < 3)) {
+          console.log('⚠️ 检测到播放异常（暂停/缓冲），尝试恢复播放');
+          await this.attemptRecoverPlayback(activeFrame, mediaType);
+        }
+
+        if (stableTicks >= 20) {
+          console.warn('⚠️ 多次恢复失败，准备刷新页面');
+          try {
+            await page.reload({ timeout: 15000, waitUntil: 'domcontentloaded' });
+            const newTarget = await this.detectMediaTarget(page);
+            if (newTarget) {
+              activeFrame = newTarget.frame;
+              await this.setPlaybackRate(activeFrame, newTarget.mediaType);
+              await this.preparePlayback(activeFrame, newTarget.mediaType);
+            }
+          } catch {
+            console.error('❌ 页面刷新失败');
+          }
+          stableTicks = 0;
+        }
+      } catch (e) {
+        console.warn('⚠️ 播放监控评估失败，继续轮询:', (e as any)?.message ?? e);
+      }
+
+      await page.waitForTimeout(1000);
+    }
+
+    console.warn('⚠️ 结束确认在最大等待时间内未通过，进行最终检查后继续');
+    const finalSnap = await this.readMediaSnapshot(activeFrame, mediaType, rate).catch(
+      () => null,
+    );
+    if (
+      finalSnap &&
+      !finalSnap.ended &&
+      !(finalSnap.dur > 0 && finalSnap.cur >= Math.max(0, finalSnap.dur - 1))
+    ) {
+      console.warn(
+        `⚠️ 最终检查显示未到末尾 (cur=${finalSnap.cur} dur=${finalSnap.dur} ended=${finalSnap.ended})，再等待 10s`,
+      );
+      await page.waitForTimeout(10000);
+    }
+    return lastKnownDur;
+  }
+
+  private async notifyAndVerifyCompletion(page: Page, durationSec = 0) {
+    const ids = extractActivityIdsFromUrl(page.url());
+    if (!ids.activityId) return;
+    await this.reportAndVerify(ids.activityId, ids.courseId, durationSec);
+  }
+
+  private async reportAndVerify(
+    activityId: number,
+    courseId: number | null,
+    durationSec = 0,
+  ): Promise<boolean> {
+    try {
+
+      let readCalled = false;
+      // 站点对 learning_activity/typed 两个端点返回 403，generic 端点仍可用，故通用端点优先
+      const modes: Array<'learning_activity' | 'typed' | 'generic'> = preferredReadMode
+        ? [
+          preferredReadMode,
+          ...(['generic', 'learning_activity', 'typed'] as const).filter(
+            (m) => m !== preferredReadMode,
+          ),
+        ]
+        : ['generic', 'learning_activity', 'typed'];
+
+      for (const mode of modes) {
+        try {
+          if (mode === 'learning_activity') {
+            await CourseApi.activitiesRead('learning_activity' as any, activityId);
+          } else if (mode === 'typed') {
+            await CourseApi.activitiesRead(this.name, activityId);
+          } else {
+            const payload =
+              durationSec > 0 ? { start: 0, end: Math.ceil(durationSec) } : {};
+            await CourseApi.markActivityRead(activityId, payload);
+          }
+          preferredReadMode = mode;
+          console.log(`✅ 已通知后端活动已阅读: ${activityId} (mode=${mode})`);
+          readCalled = true;
+          break;
+        } catch (err: any) {
+          if (err instanceof RiskControlError) throw err;
+          const status = err?.response?.status;
+          const msg = err?.message ?? String(err);
+          if (status === 404 || status === 405 || msg.includes('404')) {
+            continue;
+          }
+          console.warn('⚠️ activitiesRead 调用失败:', msg);
+        }
+      }
+
+      if (!readCalled) {
+        console.warn('⚠️ 所有 activitiesRead 上报方式均未成功，后端可能依赖页面自身心跳');
+      }
+
+      if (courseId && Config.features.strictCompletionCheck) {
+        const checkDelays = [2000, 3000, 5000, 5000, 5000, 10000];
+        let confirmed = false;
+        for (const delay of checkDelays) {
+          try {
+            const reads = await CourseApi.getActivityReadsForUser(courseId);
+            if (
+              reads.some(
+                (r) => r.activity_id === activityId && r.completeness === 'full',
+              )
+            ) {
+              confirmed = true;
+              console.log(`✅ 后端确认活动已完成: ${activityId}`);
+              break;
+            }
+          } catch {
+            // ignore single check error
+          }
+          const { promise, resolve } = Promise.withResolvers<void>();
+          setTimeout(resolve, delay);
+          await promise;
+        }
+
+        if (!confirmed) {
+          throw new Error(
+            `活动 ${activityId} 未被后端确认完成 (strictCompletionCheck=true)`,
+          );
+        }
+      }
+      return readCalled;
+    } catch (err) {
+      if (err instanceof RiskControlError) throw err;
+      console.warn('⚠️ 标记/确认活动已读失败:', err instanceof Error ? err.message : String(err));
+      if (Config.features.strictCompletionCheck) throw err;
+      return false;
+    }
+  }
+
+  // -------------------------------
+  // 🧩 工具方法区域（兼容主页面与 iframe 播放器）
+  // -------------------------------
+
+  private async detectMediaTarget(page: Page): Promise<MediaTarget | null> {
+    // 简短等待主页面媒体元素挂载
     await page
+      .locator('video, audio')
+      .first()
+      .waitFor({ state: 'attached', timeout: 6000 })
+      .catch(() => void 0);
+
+    // 扫描主框架及所有子 iframe，适配新版嵌入式播放器
+    for (const frame of page.frames()) {
+      try {
+        if ((await frame.locator('video').count()) > 0) {
+          await this.showVideoControls(frame);
+          return { frame, mediaType: 'video' };
+        }
+        if ((await frame.locator('audio').count()) > 0) {
+          return { frame, mediaType: 'audio' };
+        }
+      } catch {
+        // 忽略已销毁或跨域受限 frame
+      }
+    }
+
+    return null;
+  }
+
+  private async showVideoControls(frame: Frame) {
+    await frame
       .locator('div.mvp-replay-player-all-controls')
       .evaluate((el) => el.classList.remove('mvp-replay-player-hidden-control'))
-      .catch(() => { });
+      .catch(() => void 0);
   }
 
-  private async setPlaybackRate(page: Page, mediaType: 'video' | 'audio') {
-    await page.evaluate(
-      ({ type, rate }) => {
-        const media = document.querySelector(type) as HTMLMediaElement;
+  private async setPlaybackRate(frame: Frame, mediaType: 'video' | 'audio') {
+    const rate = Math.min(16, Math.max(0.5, Config.playRate));
+    await frame.evaluate(
+      ({ type, r }) => {
+        const media = document.querySelector(type) as HTMLMediaElement | null;
         if (media) {
-          media.playbackRate = rate;
-          media.muted = true; // muted helps with autoplay policies, reduce autoplay interruptions
+          try {
+            media.playbackRate = r;
+          } catch {
+            // ignore unsupported playbackRate
+          }
+          media.muted = true;
         }
       },
-      { type: mediaType, rate: Config.playRate },
+      { type: mediaType, r: rate },
     );
   }
 
   private async getMediaTime(
-    page: Page,
+    frame: Frame,
     mediaType: 'video' | 'audio',
   ): Promise<[string, string]> {
-    // 保留原有文本读取兼容性，但多数情况下优先使用 numeric time (见 trackProgress)
-    const [start, end] =
-      mediaType === 'video'
-        ? (await page.locator('div.mvp-time-display').textContent())!.split('/')
-        : [
-          (await page.locator('.current-time').textContent())!,
-          (await page.locator('.duration').textContent())!,
-        ];
-    return [start.trim(), end.trim()];
+    try {
+      if (mediaType === 'video') {
+        const raw = await frame
+          .locator('div.mvp-time-display')
+          .first()
+          .textContent({ timeout: 3000 });
+        const parts = raw?.split('/') ?? [];
+        if (parts.length === 2 && parts[0].trim() && parts[1].trim()) {
+          return [parts[0].trim(), parts[1].trim()];
+        }
+      } else {
+        const cur = await frame
+          .locator('.current-time')
+          .first()
+          .textContent({ timeout: 3000 });
+        const dur = await frame
+          .locator('.duration')
+          .first()
+          .textContent({ timeout: 3000 });
+        if (cur?.trim() && dur?.trim()) {
+          return [cur.trim(), dur.trim()];
+        }
+      }
+    } catch {
+      // 回退到 HTMLMediaElement 属性读取
+    }
+
+    const { cur, dur } = await frame.evaluate(
+      ({ type }) => {
+        const el = document.querySelector(type) as HTMLMediaElement | null;
+        return {
+          cur: Number.isFinite(el?.currentTime) ? el!.currentTime : 0,
+          dur: Number.isFinite(el?.duration) ? el!.duration : 0,
+        };
+      },
+      { type: mediaType },
+    );
+    return [this.timeNumberToString(cur), this.timeNumberToString(dur)];
   }
 
-  private async preparePlayback(page: Page, mediaType: 'video' | 'audio') {
+  private async preparePlayback(frame: Frame, mediaType: 'video' | 'audio') {
     if (mediaType === 'video') {
-      await this.showVideoControls(page);
-      // 尽量直接使用 Media API 而非点击控件，减少 UI 切换带来的抖动
-      await page.evaluate(() => {
+      await this.showVideoControls(frame);
+      await frame.evaluate(() => {
         const el = document.querySelector('video') as HTMLVideoElement | null;
         if (!el) return;
         try {
           el.muted = true;
-          // 某些播放器会拒绝 play()，基于 promise 的调用更稳健
           void el.play();
         } catch {
           // ignore
         }
       });
     } else {
-      await this.clickSafely(page, '.play');
-      await this.clickSafely(page, '.volume');
-    }
-  }
-
-  private async clickSafely(page: Page, selector: string) {
-    const el = page.locator(selector);
-    try {
-      await expect(el).toBeVisible({ timeout: 1000 });
-      await el.click();
-    } catch {
-      console.warn(`⚠️ 元素 ${selector} 不可点击`);
-    }
-  }
-
-  private monitorPlayback(page: Page) {
-    let lastCur = -1;
-    let stableCount = 0;
-    const interval = setInterval(async () => {
-      try {
-        const state = await page.evaluate(() => {
-          const el = document.querySelector('video') || document.querySelector('audio');
-          if (!el) return { cur: -1, paused: true, ready: 0, ended: false };
-          return {
-            cur: (el as HTMLMediaElement).currentTime,
-            paused: (el as HTMLMediaElement).paused,
-            ready: (el as HTMLMediaElement).readyState,
-            ended: (el as HTMLMediaElement).ended,
-          };
-        });
-
-        if (state.ended) {
-          // 已结束，停止监控
-          return;
-        }
-
-        // 如果 paused 或 readyState 太低，视为可能卡住
-        const cur = Math.floor(Number(state.cur) || 0);
-        if (cur === lastCur && cur > 0) {
-          stableCount++;
-        } else {
-          stableCount = 0;
-        }
-
-        lastCur = cur;
-
-        // 连续两次稳定且处于 paused 或 readyState 小于 3（HAVE_FUTURE_DATA）时尝试恢复
-        if (stableCount >= 2 && (state.paused || state.ready < 3)) {
-          console.log('⚠️ 检测到播放异常（暂停/缓冲），尝试恢复播放');
-          await this.attemptRecoverPlayback(page, stableCount);
-        }
-
-        // 连续多次恢复失败后，触发页面刷新作为最后手段
-        if (stableCount >= 8) {
-          console.warn('⚠️ 多次恢复失败，准备刷新页面');
-          try {
-            await page.reload({ timeout: 10000 });
-            await page.waitForLoadState('domcontentloaded');
-          } catch {
-            console.error('❌ 页面刷新失败');
-          }
-          stableCount = 0;
-        }
-      } catch {
-        /* ignore */
-      }
-    }, 2500);
-
-    return () => clearInterval(interval);
-  }
-
-  private async attemptRecoverPlayback(page: Page, attempt: number) {
-    try {
-      // 尝试使用 Media API 直接播放
-      const played = await page.evaluate(async ({ rate }) => {
-        const el = document.querySelector('video') as HTMLVideoElement | null;
-        if (!el) return false;
-        try {
-          el.muted = true;
-          el.playbackRate = rate;
-          await el.play();
-          return !el.paused;
-        } catch {
-          return false;
-        }
-      }, { rate: Config.playRate });
-
-      if (played) return true;
-
-      // 若播放失败，尝试轻微跳转以绕过播放器卡住状态
-      await page.evaluate(() => {
-        const el = document.querySelector('video') as HTMLVideoElement | null;
+      await frame.evaluate(() => {
+        const el = document.querySelector('audio') as HTMLAudioElement | null;
         if (!el) return;
         try {
-          el.currentTime = Math.min(el.duration || 0, (el.currentTime || 0) + 0.5);
+          el.muted = true;
+          void el.play();
         } catch {
           // ignore
         }
       });
+      await this.clickSafely(frame, '.play');
+      await this.clickSafely(frame, '.volume');
+    }
+  }
 
-      // 再次尝试播放
-      const played2 = await page.evaluate(() => {
-        const el = document.querySelector('video') as HTMLVideoElement | null;
-        if (!el) return false;
-        try {
-          void el.play();
-          return !el.paused;
-        } catch {
-          return false;
-        }
-      });
+  private async clickSafely(frame: Frame, selector: string) {
+    const el = frame.locator(selector).first();
+    try {
+      if (await el.isVisible({ timeout: 1000 })) {
+        await el.click({ timeout: 2000 });
+      }
+    } catch {
+      // ignore non-clickable helper controls
+    }
+  }
 
-      if (played2) return true;
+  private async attemptRecoverPlayback(
+    frame: Frame,
+    mediaType: 'video' | 'audio',
+  ): Promise<boolean> {
+    try {
+      const rate = Math.min(16, Math.max(0.5, Config.playRate));
+      const played = await frame.evaluate(
+        async ({ type, r }) => {
+          const el = document.querySelector(type) as HTMLMediaElement | null;
+          if (!el) return false;
+          try {
+            el.muted = true;
+            el.playbackRate = r;
+            await el.play();
+            if (!el.paused) return true;
+            if (Number.isFinite(el.duration) && el.duration > 0) {
+              el.currentTime = Math.min(el.duration, (el.currentTime || 0) + 0.5);
+            }
+            await el.play();
+            return !el.paused;
+          } catch {
+            return false;
+          }
+        },
+        { type: mediaType, r: rate },
+      );
 
-      // 作为保底，尝试点击播放控件
-      await this.clickSafely(page, '.mvp-toggle-play.mvp-first-btn-margin');
-      await page.waitForTimeout(300);
-      await this.clickSafely(page, '.mvp-toggle-play.mvp-first-btn-margin');
+      if (played) return true;
+
+      if (mediaType === 'video') {
+        await this.clickSafely(frame, '.mvp-toggle-play.mvp-first-btn-margin');
+      }
     } catch (e) {
       console.warn('⚠️ 恢复播放时出现错误', e);
     }
-
     return false;
-  }
-
-  private trackProgress(
-    page: Page,
-    progress: ProgressBar,
-    mediaType: 'video' | 'audio',
-    end: string,
-  ) {
-    let prevSec = 0;
-    const interval = setInterval(async () => {
-      try {
-        // 使用 numeric currentTime 以减少字符串解析错误干扰
-        const cur = await page.evaluate(() => {
-          const el = document.querySelector('video') || document.querySelector('audio');
-          return el ? (el as HTMLMediaElement).currentTime : 0;
-        });
-        const curSec = Math.floor(Number(cur) || 0);
-        if (curSec > prevSec) {
-          progress.tick(curSec - prevSec, {
-            tcur: this.timeNumberToString(curSec),
-            tend: end,
-          });
-          prevSec = curSec;
-        }
-      } catch {
-        // ignore
-      }
-    }, 1000);
-
-    return () => clearInterval(interval);
-  }
-
-  private async waitForPlaybackEnd(page: Page, mediaType: 'video' | 'audio') {
-    // 先等待视频开始播放（currentTime > 0 且未 paused）
-    // 使用更鲁棒的轮询：最大等待 2 分钟，超时后不抛出，而是回退到基于进度的监控。
-    const startTimeoutMs = 120000;
-    const pollIntervalMs = 500;
-    const startAt = Date.now();
-    let started = false;
-
-    while (Date.now() - startAt < startTimeoutMs) {
-      try {
-        const state = await page.evaluate(({ mediaType }) => {
-          const el = document.querySelector(mediaType) as HTMLMediaElement | null;
-          if (!el) return { exists: false, cur: 0, paused: true, cssPlaying: false };
-          // 有些自研播放器会在容器上标记播放状态，通过常见类名尝试检测
-          const container = el.closest('.mvp-replay-player, .player, .video-player');
-          const cssPlaying = container ? container.className.includes('playing') || container.className.includes('is-playing') : false;
-          return { exists: true, cur: el.currentTime || 0, paused: el.paused, cssPlaying };
-        }, { mediaType });
-
-        if (state.exists && ((state.cur || 0) > 0 && !state.paused) || state.cssPlaying) {
-          started = true;
-          break;
-        }
-      } catch (e) {
-        // 忽略评估错误，继续轮询
-      }
-      await page.waitForTimeout(pollIntervalMs);
-    }
-
-    if (!started) {
-      console.warn('⚠️ 等待视频开始播放超时（2 分钟），将启用基于进度的恢复与监控以避免误判');
-      // 不抛出错误：继续执行并依赖后续的 monitorPlayback/trackProgress 来确认播放
-    }
-
-    // 再等待播放结束：优先用 ended 属性
-    // 若 el.ended 不可靠，则要求连续两次（>=2s）满足接近结束且处于可播放状态
-    const maxConfirmWaitMs = 5 * 60 * 1000; // 最多等待 5 分钟以确认结束
-    const confirmStart = Date.now();
-
-    let consecutiveConfirm = 0;
-
-    while (Date.now() - confirmStart < maxConfirmWaitMs) {
-      try {
-        const check = await page.evaluate(() => {
-          const el = document.querySelector('video') as HTMLVideoElement | null;
-          if (!el) return { ok: false, cur: 0, dur: 0, ended: false, paused: true, ready: 0 };
-          const dur = el.duration || 0;
-          const cur = el.currentTime || 0;
-          const ended = !!el.ended;
-          const isNearEnd = dur > 0 && cur >= Math.max(0, dur - 1);
-          const isPlayable = !el.paused && el.readyState >= 3; // HAVE_FUTURE_DATA
-          return { ok: (ended || (isNearEnd && isPlayable)), cur, dur, ended, paused: el.paused, ready: el.readyState };
-        });
-
-        if (check.ok) {
-          consecutiveConfirm++;
-        } else {
-          consecutiveConfirm = 0;
-        }
-
-        // 需要连续两次确认以避免误判
-        if (consecutiveConfirm >= 2) {
-          console.log(`✅ 播放结束确认: cur=${check.cur} dur=${check.dur} ended=${check.ended} ready=${check.ready}`);
-          break;
-        }
-
-        // 如果播放器显示已结束，也立即确认
-        if (check.ended) {
-          console.log(`✅ 媒体 ended 标志为 true，立即结束: cur=${check.cur} dur=${check.dur}`);
-          break;
-        }
-
-        // 若在等待期间播放仍在推进，可继续等待
-        await page.waitForTimeout(1000);
-      } catch (e) {
-        // 忽略评估错误，继续轮询
-        console.warn('⚠️ 结束确认评估失败，继续轮询:', (e as any)?.message ?? e);
-        await page.waitForTimeout(1000);
-      }
-    }
-
-    if (consecutiveConfirm < 2) {
-      console.warn('⚠️ 结束确认在最大等待时间内未通过，仍将进行一次最终检查并继续，避免阻塞过久');
-      // 最终检查一次，如果依然未接近结束，给予额外缓冲时间
-      const finalCheck = await page.evaluate(() => {
-        const el = document.querySelector('video') as HTMLVideoElement | null;
-        if (!el) return { cur: 0, dur: 0, ended: false };
-        return { cur: el.currentTime || 0, dur: el.duration || 0, ended: !!el.ended };
-      });
-
-      if (!finalCheck.ended && !(finalCheck.dur > 0 && finalCheck.cur >= Math.max(0, finalCheck.dur - 1))) {
-        console.warn(`⚠️ 最终检查显示未到末尾 (cur=${finalCheck.cur} dur=${finalCheck.dur} ended=${finalCheck.ended})，再等待 10s 以防误判`);
-        await page.waitForTimeout(10000);
-      }
-    }
   }
 
   // -------------------------------
@@ -467,25 +608,28 @@ export default class OnlineVideoProc implements Processor {
     const bar = new ProgressBar('🎬 正在播放 [:bar] :percent :tcur/:tend', {
       head: '>',
       incomplete: ' ',
-      total: end,
+      total: Math.max(1, end),
       width: 30,
       clear: true,
     });
-    bar.tick(cur, {
-      tcur: this.timeNumberToString(cur),
-      tend: this.timeNumberToString(end),
-    });
+    if (cur > 0) {
+      bar.tick(Math.min(cur, end), {
+        tcur: this.timeNumberToString(cur),
+        tend: this.timeNumberToString(end),
+      });
+    }
     return bar;
   }
 
   private timeNumberToString(sec: number): string {
-    const h = Math.floor(sec / 3600)
+    const safe = Math.max(0, Math.floor(sec));
+    const h = Math.floor(safe / 3600)
       .toString()
       .padStart(2, '0');
-    const m = Math.floor((sec % 3600) / 60)
+    const m = Math.floor((safe % 3600) / 60)
       .toString()
       .padStart(2, '0');
-    const s = Math.floor(sec % 60)
+    const s = Math.floor(safe % 60)
       .toString()
       .padStart(2, '0');
     return `${h}:${m}:${s}`;

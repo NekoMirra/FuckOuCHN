@@ -1,97 +1,65 @@
-import { Page } from 'playwright';
-
-import { CourseType, Processor } from '../processor.js';
-
-import { waitForSPALoaded } from '../../utils.js';
+import type { Page } from 'playwright';
+import type { CourseType, Processor } from '../processor.js';
+import type { CourseInfo } from '../search.js';
+import CourseApi from '../../api/course.js';
+import { RiskControlError } from '../../api/axiosInstance.js';
+import { extractActivityIdsFromUrl } from '../../utils.js';
 
 export default class WebLinkProc implements Processor {
   name: CourseType = 'web_link';
 
+  async apiExec(info: CourseInfo): Promise<boolean> {
+    return await CourseApi.completeActivityByApi(info);
+  }
+
   async exec(page: Page) {
-    await waitForSPALoaded(page);
+    // 兼容多种线上链接按钮形态（观看回放、打开链接、立即访问、外链 a[target="_blank"]）
+    const linkBtn = page
+      .getByText(/观看回放|打开链接|立即访问|访问链接/)
+      .or(page.locator('.activity-web-link a[href], .web-link-activity a[href]'))
+      .first();
 
-    // 线上链接的页面形态不稳定：有时没有“观看回放”，有时元素存在但不可点击。
-    // 这里做 fail-fast，避免长时间卡在 locator action 上。
-    const replay = page.getByText('观看回放').first();
-
-    const hasReplay = await replay
-      .isVisible({ timeout: 1200 })
+    const visible = await linkBtn
+      .waitFor({ state: 'visible', timeout: 2500 })
       .then(() => true)
       .catch(() => false);
 
-    if (!hasReplay) {
-      console.log('不支持: 未找到“观看回放”');
-      return;
+    if (visible) {
+      try {
+        // 监听可能弹出的新标签页并及时关闭，避免 Electron/Chromium 标签页泄漏
+        const popupPromise = page
+          .context()
+          .waitForEvent('page', { timeout: 2000 })
+          .catch(() => null);
+
+        await linkBtn.click({ timeout: 2000, force: true });
+        const popup = await popupPromise;
+        if (popup && popup !== page) {
+          await popup.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => void 0);
+          await popup.close().catch(() => void 0);
+        } else {
+          await page.waitForTimeout(600);
+        }
+      } catch (e) {
+        console.log('⚠️ 线上链接点击失败，将尝试通过 API 标记已读:', (e as Error).message);
+      }
+    } else {
+      console.log('ℹ️ 页面未找到可见的跳转按钮，尝试通过 API 标记线上链接已读');
     }
 
-    try {
-      await replay.click({ timeout: 1500, force: true });
-      // 点完后给页面一点点时间加载/弹窗渲染，避免后续流程误判
-      await page.waitForTimeout(800);
-    } catch (e) {
-      console.log('不支持: “观看回放”不可点击', (e as Error).message);
+    // 无论按钮是否可见，均尝试上报已读状态以确保完成度更新
+    const { activityId } = extractActivityIdsFromUrl(page.url());
+    if (activityId) {
+      try {
+        await CourseApi.markActivityRead(activityId);
+      } catch (err) {
+        if (err instanceof RiskControlError) throw err;
+        try {
+          await CourseApi.activitiesRead('web_link', activityId);
+        } catch (fallbackErr) {
+          if (fallbackErr instanceof RiskControlError) throw fallbackErr;
+        }
+      }
     }
   }
 }
-
-// https://v.ouchn.cn/live/watch/heartbeat/[liveId]?参数1=值1&参数2=值2&...
-// liveId 获取方式 window.originLiveId
-// t=时间戳
-// tid=xylink-live_58e84848652dbc42955dd239990dd20a
-
-// tid 计算方式
-// const c = {
-//   "clientType": "xylink-live",
-//   "n-ua": "3.10.0"
-// }
-// const generateRequestId = function(clientType) {
-//   return "".concat(clientType, "_").concat(generateUUID())
-// }
-
-// const generateUUID = function() {
-//   var e = (new Date).getTime();
-//   return "xyxxxxxyxxxxyxxxyxxxxxxxxyxxxxxy".replace(/[xy]/g, function(t) {
-//    var n = (e + 16 * Math.random()) % 16 | 0;
-//    return e = Math.floor(e / 16),
-//    ("x" === t ? n : 3 & n | 8).toString(16)
-//   })
-// }
-
-// console.log(generateRequestId(c.clientType))
-
-// videoType=flv 视频格式
-// randomStr=6FQV2WTJXOXCKAF2FX4U8KFOKKMXOME1 随机字符串
-// haveVideoSrc=none 视频源
-// upvoteCount=0 点赞数
-// watchStatus=STAY_VIEW_PAGE	观看状态
-// newFingerPrint2Id=987A416F2314FEB4C93208D0D0A2A1D9 指纹
-
-// 获取指纹的接口
-
-// c = n(28)
-// d = Object(c.a)(l, 2)
-
-// function d() {
-//    return /android|iphone|ipad/.test(c.toLowerCase()) || /Mac|Mac OS/.test(c) ? e : d() && u() && r.a.isStartLiveing ? (console.log("\u5f53\u524d\u4e3awin7\u7cfb\u7edf\u7684ie\uff0c\u4f7f\u7528rtmp\u683c\u5f0f\u64ad\u653e\u3002"),
-//    "rtmp") : u() && r.a.isStartLiveing ? (console.log("\u5f53\u524d\u4e3awin10\u7cfb\u7edf\u7684ie\uff0c\u4f7f\u7528m3u8\u683c\u5f0f\u64ad\u653e\u3002"),
-//    "m3u8") : window.MediaSource && window.MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E,mp4a.40.2"') ? "flv" : e
-// }
-
-// videoType: d("m3u8"),
-//  Re.get("/api/rest/live-audience/external/xylink/audience/v1", {
-//         liveId: e,
-//         videoType: t,
-//         randomStr: n,
-//         areaCode: a,
-//         securityKey: Fe.apiGatewayParams.securityKey,
-//         token: Fe.heartbeatToken
-//     })
-//   }
-
-// baseURL: //v.ouchn.cn
-// Accept: "application/json, text/plain, */*"
-// Aud-Token:
-// method: 'get'
-// areaCode: null
-// randomStr: "YYNIEXES3XY2AZGUXTBYGJ96XD2T9JXW"
-// videoType: "flv"

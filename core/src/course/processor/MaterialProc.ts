@@ -1,112 +1,148 @@
-import { Page } from 'playwright';
-
-import { CourseType, Processor } from '../processor.js';
+import type { Page } from 'playwright';
+import type { CourseType, Processor } from '../processor.js';
+import type { CourseInfo } from '../search.js';
+import CourseApi from '../../api/course.js';
+import { RiskControlError } from '../../api/axiosInstance.js';
+import { extractActivityIdsFromUrl } from '../../utils.js';
 
 export default class Material implements Processor {
   name: CourseType = 'material';
 
+  async apiExec(info: CourseInfo): Promise<boolean> {
+    return await CourseApi.completeActivityByApi(info);
+  }
+
   /**
-   * 自动滚动 PDF/页面内容到底部
+   * 自动滚动 PDF/页面内容到底部（合并多容器检测，减少无效往返与固定等待）
    */
   private async scrollToBottom(page: Page) {
-    // 尝试滚动 file-previewer 中的内容
-    const previewerContent = page.locator('#file-previewer .content, #file-previewer .file-content, #file-previewer iframe');
+    let scrolled = false;
 
-    try {
-      // 先尝试滚动 iframe 内容（PDF 预览通常在 iframe 中）
-      const iframe = page.frameLocator('#file-previewer iframe');
-      const iframeBody = iframe.locator('body, html');
-
-      if (await iframeBody.count() > 0) {
-        await iframeBody.first().evaluate((el) => {
-          el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-        }).catch(() => { });
-        await page.waitForTimeout(500);
-      }
-    } catch {
-      // iframe 不存在或无法访问
-    }
-
-    // 尝试滚动预览容器本身
-    try {
-      const container = page.locator('#file-previewer .content');
-      if (await container.count() > 0) {
-        await container.evaluate((el) => {
+    if ((await page.locator('#file-previewer iframe').count()) > 0) {
+      try {
+        const iframeBody = page
+          .frameLocator('#file-previewer iframe')
+          .locator('body, html')
+          .first();
+        await iframeBody.evaluate((el) => {
           el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
         });
-        await page.waitForTimeout(500);
+        scrolled = true;
+      } catch {
+        // iframe 不可访问或跨域
       }
-    } catch {
-      // 容器不存在
     }
 
-    // 尝试滚动可能的 PDF 查看器容器
-    try {
-      const pdfViewer = page.locator('#file-previewer .pdf-viewer, #file-previewer .viewer-container, #file-previewer [class*="scroll"]');
-      if (await pdfViewer.count() > 0) {
-        await pdfViewer.first().evaluate((el) => {
-          el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-        });
-        await page.waitForTimeout(500);
-      }
-    } catch {
-      // PDF 查看器容器不存在
+    const containerScrolled = await page
+      .evaluate(() => {
+        const selectors = [
+          '#file-previewer .content',
+          '#file-previewer .pdf-viewer',
+          '#file-previewer .viewer-container',
+          '#file-previewer [class*="scroll"]',
+        ];
+        let didScroll = false;
+        for (const sel of selectors) {
+          const el = document.querySelector<HTMLElement>(sel);
+          if (el && el.scrollHeight > el.clientHeight) {
+            el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+            didScroll = true;
+          }
+        }
+        return didScroll;
+      })
+      .catch(() => false);
+
+    if (scrolled || containerScrolled) {
+      await page.waitForTimeout(400);
     }
   }
 
   async exec(page: Page) {
-    await page.waitForSelector('div.activity-material', { state: 'visible', timeout: 10000 }).catch(() => {
-      console.log('未找到资料区域，跳过');
-    });
+    const found = await page
+      .waitForSelector('div.activity-material, .attachment-row', {
+        state: 'visible',
+        timeout: 10000,
+      })
+      .then(() => true)
+      .catch(() => false);
 
-    const pdfs = await page.locator('.activity-material a:text("查看")').all();
-    console.log(`发现 ${pdfs.length} 个 PDF 资料`);
+    const pdfs = found
+      ? await page
+        .locator(
+          '.activity-material a:has-text("查看"), .activity-material a:has-text("预览"), .attachment-row a:has-text("查看")',
+        )
+        .all()
+      : [];
+
+    console.log(`发现 ${pdfs.length} 个可预览资料`);
+
+    const previewer = page.locator('#file-previewer');
+    const closeBtn = page.locator('#file-previewer .header > a.close');
+
+    let consecutiveFailures = 0;
 
     for (let i = 0; i < pdfs.length; i++) {
       const pdf = pdfs[i];
       try {
-        // 确保弹窗已关闭
-        await page.locator('#file-previewer').waitFor({ state: 'hidden', timeout: 2000 }).catch(() => { });
+        if (i > 0) {
+          await previewer.waitFor({ state: 'hidden', timeout: 2000 }).catch(() => void 0);
+        }
 
         await pdf.click({ timeout: 5000 });
+        await previewer.waitFor({ state: 'visible', timeout: 10000 });
 
-        // 等待弹窗打开
-        await page.locator('#file-previewer').waitFor({ state: 'visible', timeout: 10000 });
-
-        // 等待一小段时间让内容加载
-        await page.waitForTimeout(1000);
-
-        // 自动滚动到底部
+        await page.waitForTimeout(500);
         await this.scrollToBottom(page);
         console.log(`  📜 已滚动 PDF ${i + 1}/${pdfs.length} 到底部`);
 
-        // 关闭弹窗
-        const closeBtn = page.locator('#file-previewer .header > a.close');
         await closeBtn.click({ timeout: 5000 });
-
-        // 等待弹窗完全关闭
-        await page.locator('#file-previewer').waitFor({ state: 'hidden', timeout: 5000 });
+        await previewer.waitFor({ state: 'hidden', timeout: 5000 });
 
         console.log(`  ✅ 查看 PDF ${i + 1}/${pdfs.length}`);
+        consecutiveFailures = 0;
       } catch (e) {
-        console.warn(`  ⚠️ PDF ${i + 1} 处理失败，尝试关闭弹窗继续: ${String(e).slice(0, 100)}`);
-        // 尝试强制关闭弹窗
-        await page.locator('#file-previewer .header > a.close').click({ timeout: 2000, force: true }).catch(() => { });
-        await page.locator('#file-previewer').waitFor({ state: 'hidden', timeout: 3000 }).catch(() => { });
-        // 如果还是关不掉，按 ESC
-        await page.keyboard.press('Escape').catch(() => { });
-        await page.waitForTimeout(500);
+        consecutiveFailures += 1;
+        console.warn(
+          `  ⚠️ PDF ${i + 1} 处理失败（连续 ${consecutiveFailures} 次），尝试关闭弹窗继续: ${String(e).slice(0, 100)}`,
+        );
+        await closeBtn.click({ timeout: 2000, force: true }).catch(() => void 0);
+        await previewer.waitFor({ state: 'hidden', timeout: 3000 }).catch(() => void 0);
 
-        // 如果弹窗仍然存在，强制重载页面
-        const isStillOpen = await page.locator('#file-previewer').isVisible().catch(() => false);
-        if (isStillOpen) {
+        if (await previewer.isVisible().catch(() => false)) {
+          await page.keyboard.press('Escape').catch(() => void 0);
+          await page.waitForTimeout(300);
+        }
+
+        if (await previewer.isVisible().catch(() => false)) {
           console.warn(`  🔄 弹窗无法关闭，强制重载页面...`);
-          await page.reload({ timeout: 120000 }).catch(() => {
+          await page.reload({ timeout: 60000, waitUntil: 'domcontentloaded' }).catch(() => {
             console.error(`  ❌ 页面重载失败`);
           });
-          await page.waitForTimeout(2000);
-          // 重载后跳出循环，避免继续处理可能导致的错误
+          await page.waitForTimeout(1000);
           break;
+        }
+
+        if (consecutiveFailures >= 3) {
+          console.warn('  ⏭️ 连续 3 次失败，跳过剩余资料，改由接口上报已读');
+          break;
+        }
+      }
+    }
+
+    // 兜底：资料无法在线预览或连续处理失败时，通过 API 触发已读上报
+    if (pdfs.length === 0 || consecutiveFailures > 0) {
+      const { activityId } = extractActivityIdsFromUrl(page.url());
+      if (activityId) {
+        try {
+          await CourseApi.markActivityRead(activityId);
+        } catch (err) {
+          if (err instanceof RiskControlError) throw err;
+          try {
+            await CourseApi.activitiesRead('material', activityId);
+          } catch (fallbackErr) {
+            if (fallbackErr instanceof RiskControlError) throw fallbackErr;
+          }
         }
       }
     }

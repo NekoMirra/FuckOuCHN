@@ -4,62 +4,53 @@ import BaseSubjectResolver, { BatchRequestItem, Option } from './BaseSubjectReso
 
 class SingleSelection extends BaseSubjectResolver {
   protected type: SubjectType = 'single_selection';
-  private wrongOptions: Option[] = [];
+  private wrongOptionIds = new Set<OptionId>();
 
   async addAnswerFilter(_: number, ...optionIds: OptionId[]) {
-    this.wrongOptions = [
-      ...new Set([
-        ...this.wrongOptions,
-        ...optionIds.map((optId) => {
-          const option = this.subject.options.find(({ id }) => id == optId);
-          if (!option)
-            throw new Error(format("Oops! don't have:", optId, 'Option'));
-          return option;
-        }),
-      ]),
-    ];
+    const validIds = new Set(this.subject.options.map((o) => o.id));
+    for (const optId of optionIds) {
+      if (!validIds.has(optId)) {
+        throw new Error(format("Oops! don't have:", optId, 'Option'));
+      }
+      this.wrongOptionIds.add(optId);
+    }
+  }
+
+  private getRemainingOptions(): Option[] {
+    return this.subject.options.filter((opt) => !this.wrongOptionIds.has(opt.id));
+  }
+
+  private getFullDescription(): string {
+    return this.subject.parentDescription
+      ? `${this.subject.parentDescription}\n\n问题: ${this.subject.description}`
+      : this.subject.description;
   }
 
   override getBatchRequestData(): BatchRequestItem | null {
     if (this.isPass()) return null;
 
-    // 返回过滤后的选项
-    const opts = this.subject.options.flatMap((opt) =>
-      new Set(this.wrongOptions.map(({ id }) => id)).has(opt.id) ? [] : opt,
-    );
-
-    // 如果有父题目描述（如 cloze 的主题目），合并到描述中
-    const fullDescription = this.subject.parentDescription
-      ? `${this.subject.parentDescription}\n\n问题: ${this.subject.description}`
-      : this.subject.description;
-
+    const opts = this.getRemainingOptions();
     return {
       id: this.subject.id,
       type: this.type,
-      description: fullDescription,
+      description: this.getFullDescription(),
       options: opts.map((o) => o.content),
     };
   }
 
   async getAnswer(): Promise<OptionId[]> {
-    const { options, description, parentDescription } = this.subject;
+    const { options } = this.subject;
 
-    if (this.wrongOptions.length == options.length) {
+    if (this.wrongOptionIds.size >= options.length) {
       throw new Error('impossable: all options is wrong!!');
     }
 
-    // only leave one option
-    if (this.isPass()) {
-      const opt = options.find(
-        ({ id }) => !new Set(this.wrongOptions.map(({ id }) => id)).has(id),
-      );
-      if (!opt) throw new Error("impossable: can't find option???");
-      return [opt.id];
-    }
+    const opts = this.getRemainingOptions();
 
-    const opts = options.flatMap((opt) =>
-      new Set(this.wrongOptions.map(({ id }) => id)).has(opt.id) ? [] : opt,
-    );
+    // only leave one option
+    if (opts.length === 1) {
+      return [opts[0].id];
+    }
 
     // 优先使用预获取的结果
     if (this._prefetchedResult?.indices?.length) {
@@ -70,35 +61,30 @@ class SingleSelection extends BaseSubjectResolver {
       }
     }
 
-    // 如果有父题目描述，合并到描述中
-    const fullDescription = parentDescription
-      ? `${parentDescription}\n\n问题: ${description}`
-      : description;
+    const answer = await this.aiModel
+      .getResponse(
+        this.type,
+        this.getFullDescription(),
+        opts.map(({ content }) => content),
+      )
+      .catch((e) => {
+        console.warn(
+          `单选/判断题 AI 获取失败，使用兜底选项(第一个)：subject=${this.subject.id} type=${this.type} err=${String(e)}`,
+        );
+        return 0;
+      });
 
-    const answer = await this.aiModel.getResponse(
-      this.type,
-      fullDescription,
-      opts.map(({ content }) => content),
-    ).catch((e) => {
-      console.warn(
-        `单选/判断题 AI 获取失败，使用兜底选项(第一个)：subject=${this.subject.id} type=${this.type} err=${String(e)}`,
-      );
-      return 0;
-    });
-
-    const idx = Number.isInteger(answer) && answer >= 0 && answer < opts.length ? answer : 0;
+    const idx =
+      Number.isInteger(answer) && answer >= 0 && answer < opts.length ? answer : 0;
     return [opts[idx].id];
   }
 
   isPass(): boolean {
-    return this.subject.options.length - this.wrongOptions.length == 1;
+    return this.subject.options.length - this.wrongOptionIds.size === 1;
   }
 
-  /**
-   * 重置状态（当分数不达预期时调用，丢弃历史收集的错误答案）
-   */
   reset(): void {
-    this.wrongOptions = [];
+    this.wrongOptionIds.clear();
     this.clearPrefetchedResult();
   }
 }

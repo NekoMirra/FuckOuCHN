@@ -1,7 +1,7 @@
-import test from '@playwright/test';
-import AIModel, { Num, num2Letter } from '../../src/ai/AIModel.js';
+import { test } from '@playwright/test';
+import AIModel from '../../src/ai/AIModel.js';
 import { OptionId, SubjectType } from '../../src/api/Exam.js';
-import { Subject } from '../../src/course/exam/BaseSubjectResolver';
+import { Subject } from '../../src/course/exam/BaseSubjectResolver.js';
 import { createResolver } from '../../src/course/exam/resolver.js';
 
 test('多选题决策', async () => {

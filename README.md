@@ -20,7 +20,7 @@
 
 #### 1. 环境准备
 
-- 安装 [Node.js](https://nodejs.org/zh-cn) (v18+)
+- 安装 [Node.js](https://nodejs.org/zh-cn) (v22.12+)
 - 安装 [Yarn](https://yarnpkg.com/)
 
 ```bash

@@ -1,4 +1,4 @@
-import test, { expect } from '@playwright/test';
+import { test, expect } from '@playwright/test';
 import { indexToLabel, labelToIndex } from '../src/ai/AIModel.js';
 
 test('选项标签 A/Z/AA 转换', async () => {

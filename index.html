@@ -1,266 +1,529 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 
-  <head>
-    <meta charset="UTF-8">
-    <!-- https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP -->
-    <meta http-equiv="Content-Security-Policy"
-          content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'">
-    <title>ImsTechAuto</title>
-    <style>
-      :root {
-        color-scheme: dark;
-        --bg: #0b1020;
-        --panel: rgba(255, 255, 255, 0.06);
-        --panel2: rgba(255, 255, 255, 0.08);
-        --text: rgba(255, 255, 255, 0.92);
-        --muted: rgba(255, 255, 255, 0.65);
-        --good: #35c38e;
-        --warn: #f6c343;
-        --bad: #ff5a67;
-        --accent: #7aa2ff;
-        --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-        --sans: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji",
-          "Segoe UI Emoji";
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'">
+  <title>ImsTechAuto</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0a0b0d;
+      --panel: #121418;
+      --panel-2: #171a1f;
+      --line: #262a31;
+      --line-2: #3a4048;
+      --text: #e6e7e9;
+      --muted: #848a94;
+      --dim: #565c65;
+      --accent: #ffcc00;
+      --ok: #37d67a;
+      --warn: #ffb020;
+      --bad: #ff4d4f;
+      --mono: ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+      --sans: "Bahnschrift", "DIN Alternate", ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      height: 100%;
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* 顶部警示条纹：工业界面的标识性元素 */
+    .stripe {
+      height: 5px;
+      background: repeating-linear-gradient(135deg,
+          var(--accent) 0 12px,
+          #0a0b0d 12px 24px);
+    }
+
+    .shell {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 18px 20px 30px;
+      display: grid;
+      gap: 14px;
+    }
+
+    .hud {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .brand {
+      display: flex;
+      gap: 14px;
+      align-items: stretch;
+    }
+
+    .mark {
+      width: 8px;
+      background: var(--accent);
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: 0.24em;
+      text-transform: uppercase;
+    }
+
+    .brand .sub {
+      margin-top: 5px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      letter-spacing: 0.06em;
+    }
+
+    .chips {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 12px;
+      border: 1px solid var(--line-2);
+      background: var(--panel-2);
+      font-size: 10px;
+      letter-spacing: 0.2em;
+      text-transform: uppercase;
+      color: var(--muted);
+      clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
+    }
+
+    .chip b {
+      font-family: var(--mono);
+      font-size: 13px;
+      letter-spacing: 0.06em;
+      color: var(--text);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      background: var(--dim);
+    }
+
+    .dot.good {
+      background: var(--ok);
+    }
+
+    .dot.warn {
+      background: var(--warn);
+    }
+
+    .dot.bad {
+      background: var(--bad);
+    }
+
+    .panel {
+      position: relative;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      padding: 14px 16px 16px;
+    }
+
+    .panel.headline::before {
+      content: "";
+      position: absolute;
+      left: -1px;
+      top: -1px;
+      bottom: -1px;
+      width: 3px;
+      background: var(--accent);
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 10px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .panel-title {
+      font-size: 11px;
+      letter-spacing: 0.24em;
+      text-transform: uppercase;
+      color: var(--text);
+    }
+
+    .panel-note {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--dim);
+      letter-spacing: 0.04em;
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: 1.5fr 1fr 1fr 1fr;
+      gap: 10px;
+    }
+
+    .metric {
+      border: 1px solid var(--line);
+      background: var(--panel-2);
+      padding: 10px 12px 11px;
+      min-width: 0;
+      clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
+    }
+
+    .metric .k {
+      font-size: 10px;
+      letter-spacing: 0.2em;
+      text-transform: uppercase;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .metric .v {
+      margin-top: 6px;
+      font-family: var(--mono);
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .metric .v.accent {
+      color: var(--accent);
+    }
+
+    .metric .v.ok {
+      color: var(--ok);
+    }
+
+    .metric .v.warn {
+      color: var(--warn);
+    }
+
+    .metric .v.bad {
+      color: var(--bad);
+    }
+
+    .bar {
+      position: relative;
+      height: 12px;
+      margin-top: 12px;
+      background: #0c0e11;
+      border: 1px solid var(--line-2);
+      overflow: hidden;
+    }
+
+    .bar>i {
+      display: block;
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 160ms linear;
+    }
+
+    /* 分段刻度：让进度条读起来像仪表 */
+    .bar::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image: repeating-linear-gradient(90deg,
+          transparent 0 23px,
+          rgba(0, 0, 0, 0.6) 23px 24px);
+      pointer-events: none;
+    }
+
+    .split {
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr;
+      gap: 14px;
+      align-items: start;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 12px;
+      table-layout: fixed;
+    }
+
+    th {
+      padding: 6px 8px 8px;
+      text-align: left;
+      font-family: var(--sans);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--muted);
+      border-bottom: 1px solid var(--line-2);
+    }
+
+    td {
+      padding: 9px 8px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+      word-break: break-all;
+    }
+
+    tbody tr:hover td {
+      background: rgba(255, 204, 0, 0.04);
+    }
+
+    tbody tr.idle td {
+      color: var(--dim);
+    }
+
+    .wtag {
+      display: inline-block;
+      min-width: 32px;
+      padding: 2px 6px;
+      border: 1px solid var(--line-2);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      color: var(--text);
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+    }
+
+    .controls button {
+      background: var(--panel-2);
+      border: 1px solid var(--line-2);
+      color: var(--text);
+      font: inherit;
+      letter-spacing: 0.08em;
+      padding: 4px 12px;
+      cursor: pointer;
+    }
+
+    .controls button:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .controls button:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+
+    .controls span {
+      color: var(--muted);
+      letter-spacing: 0.08em;
+    }
+
+    .groups {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+      gap: 8px;
+    }
+
+    .group-row {
+      border: 1px solid var(--line);
+      background: var(--panel-2);
+      padding: 8px 10px;
+      display: grid;
+      gap: 6px;
+    }
+
+    .group-row.pending {
+      opacity: 0.5;
+    }
+
+    .group-row.active {
+      border-color: var(--accent);
+    }
+
+    .group-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+    }
+
+    .group-head span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .group-head b {
+      font-family: var(--mono);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .group-bar {
+      height: 4px;
+      background: #0c0e11;
+      border: 1px solid var(--line-2);
+    }
+
+    .group-bar>i {
+      display: block;
+      height: 100%;
+      background: var(--ok);
+      transition: width 160ms linear;
+    }
+
+    .log {
+      height: 420px;
+      overflow: auto;
+      padding: 10px 12px;
+      background: #0c0e11;
+      border: 1px solid var(--line);
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-all;
+      color: #cfd3d8;
+    }
+
+    .log::-webkit-scrollbar,
+    .body-scroll::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+
+    .log::-webkit-scrollbar-thumb {
+      background: var(--line-2);
+    }
+
+    .log::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    @media (max-width: 1020px) {
+      .split {
+        grid-template-columns: 1fr;
       }
 
-      html,
-      body {
-        height: 100%;
-        margin: 0;
-        background: radial-gradient(1200px 800px at 30% 20%, rgba(122, 162, 255, 0.15), transparent),
-          radial-gradient(900px 600px at 70% 60%, rgba(53, 195, 142, 0.12), transparent), var(--bg);
-        color: var(--text);
-        font-family: var(--sans);
+      .metrics {
+        grid-template-columns: 1fr 1fr;
       }
+    }
+  </style>
+</head>
 
-      .wrap {
-        max-width: 1100px;
-        margin: 0 auto;
-        padding: 18px;
-        display: grid;
-        gap: 12px;
-      }
-
-      .top {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-      }
-
-      .brand {
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-      }
-
-      .brand h1 {
-        font-size: 18px;
-        margin: 0;
-        letter-spacing: 0.2px;
-      }
-
-      .brand .sub {
-        color: var(--muted);
-        font-size: 12px;
-      }
-
-      .panel {
-        background: var(--panel);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 12px;
-        padding: 12px;
-        backdrop-filter: blur(8px);
-      }
-
-      .grid {
-        display: grid;
-        grid-template-columns: 1.1fr 0.9fr;
-        gap: 12px;
-      }
-
-      .row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        flex-wrap: wrap;
-      }
-
-      .kpi {
-        display: flex;
-        gap: 10px;
-        align-items: baseline;
-      }
-
-      .kpi .label {
-        color: var(--muted);
-        font-size: 12px;
-      }
-
-      .kpi .value {
-        font-weight: 600;
-        font-size: 14px;
-      }
-
-      .bar {
-        height: 10px;
-        background: rgba(255, 255, 255, 0.08);
-        border-radius: 999px;
-        overflow: hidden;
-        border: 1px solid rgba(255, 255, 255, 0.10);
-      }
-
-      .bar>i {
-        display: block;
-        height: 100%;
-        width: 0%;
-        background: linear-gradient(90deg, var(--accent), var(--good));
-        transition: width 180ms ease;
-      }
-
-      table {
-        width: 100%;
-        border-collapse: collapse;
-        font-family: var(--mono);
-        font-size: 12px;
-      }
-
-      th,
-      td {
-        text-align: left;
-        padding: 8px 6px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-        vertical-align: top;
-      }
-
-      th {
-        color: rgba(255, 255, 255, 0.72);
-        font-weight: 600;
-      }
-
-      .badge {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 2px 8px;
-        border-radius: 999px;
-        background: var(--panel2);
-        border: 1px solid rgba(255, 255, 255, 0.10);
-        font-size: 12px;
-      }
-
-      .dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 999px;
-        background: var(--muted);
-      }
-
-      .dot.good {
-        background: var(--good);
-      }
-
-      .dot.warn {
-        background: var(--warn);
-      }
-
-      .dot.bad {
-        background: var(--bad);
-      }
-
-      .log {
-        height: 360px;
-        overflow: auto;
-        font-family: var(--mono);
-        font-size: 12px;
-        line-height: 1.45;
-        background: rgba(0, 0, 0, 0.20);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 10px;
-        padding: 10px;
-        white-space: pre-wrap;
-      }
-
-      .muted {
-        color: var(--muted);
-      }
-
-      @media (max-width: 980px) {
-        .grid {
-          grid-template-columns: 1fr;
-        }
-      }
-    </style>
-  </head>
-
-  <body>
-    <div class="wrap">
-      <div class="top">
-        <div class="brand">
+<body>
+  <div class="stripe"></div>
+  <div class="shell">
+    <div class="hud">
+      <div class="brand">
+        <div class="mark"></div>
+        <div>
           <h1>ImsTechAuto</h1>
           <div class="sub">
-            Node <span id="node-version"></span> · Chromium <span id="chrome-version"></span> · Electron
+            Node <span id="node-version"></span> / Chromium <span id="chrome-version"></span> / Electron
             <span id="electron-version"></span>
           </div>
         </div>
-        <div class="badge" title="并发度（_CONCURRENCY）">
+      </div>
+      <div class="chips">
+        <div class="chip" title="并发度（_CONCURRENCY）">
           <span class="dot" id="ui-dot"></span>
           <span>并发</span>
           <b id="ui-concurrency">1</b>
         </div>
       </div>
+    </div>
 
-      <div class="panel">
-        <div class="row">
-          <div class="kpi">
-            <span class="label">当前课程组</span>
-            <span class="value" id="ui-group">-</span>
-          </div>
-          <div class="kpi">
-            <span class="label">进度</span>
-            <span class="value" id="ui-progress">0 / 0</span>
-          </div>
+    <div class="panel headline">
+      <div class="panel-head">
+        <div class="panel-title">当前作业区</div>
+        <div class="panel-note">最后更新 <span id="ui-last">-</span></div>
+      </div>
+      <div class="metrics">
+        <div class="metric">
+          <div class="k">课程组</div>
+          <div class="v accent" id="ui-group">-</div>
         </div>
-        <div style="height:10px"></div>
-        <div class="bar"><i id="ui-bar"></i></div>
-        <div style="height:8px"></div>
-        <div class="row muted">
-          <div>完成 <span id="ui-done">0</span> · 跳过 <span id="ui-skip">0</span> · 失败 <span id="ui-err">0</span></div>
-          <div>最后更新：<span id="ui-last">-</span></div>
+        <div class="metric">
+          <div class="k">进度</div>
+          <div class="v" id="ui-progress">0 / 0</div>
+        </div>
+        <div class="metric">
+          <div class="k">完成</div>
+          <div class="v ok" id="ui-done">0</div>
+        </div>
+        <div class="metric">
+          <div class="k">跳过 / 失败</div>
+          <div class="v warn"><span id="ui-skip">0</span> / <span class="bad" id="ui-err">0</span></div>
         </div>
       </div>
-
-      <div class="grid">
-        <div class="panel">
-          <div class="row">
-            <div class="kpi"><span class="label">Worker 状态</span><span class="value">实时</span></div>
-            <div class="muted">显示每个页面正在处理的条目</div>
-          </div>
-          <div style="height:8px"></div>
-          <table>
-            <thead>
-              <tr>
-                <th style="width:70px">Worker</th>
-                <th style="width:90px">序号</th>
-                <th>当前任务</th>
-              </tr>
-            </thead>
-            <tbody id="ui-workers"></tbody>
-          </table>
-        </div>
-
-        <div class="panel">
-          <div class="row">
-            <div class="kpi"><span class="label">日志</span><span class="value">最近 200 条</span></div>
-            <div class="muted">按事件整理，不会像控制台那样炸屏</div>
-          </div>
-          <div style="height:8px"></div>
-          <div class="log" id="ui-log"></div>
-        </div>
+      <div class="bar">
+        <i id="ui-bar"></i>
       </div>
     </div>
-  </body>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div class="panel-title">课程进度</div>
+        <div class="controls">
+          <button id="ui-pause" type="button">暂停</button>
+          <button id="ui-resume" type="button">继续</button>
+          <button id="ui-stop" type="button">停止</button>
+          <span id="ui-state">运行中</span>
+        </div>
+        <div class="panel-note">按完成度升序，优先处理落后的课程组</div>
+      </div>
+      <div class="groups" id="ui-groups"></div>
+    </div>
+
+    <div class="split">
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title">工作单元</div>
+          <div class="panel-note">每个页面正在处理的条目</div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th style="width:74px">Unit</th>
+              <th style="width:96px">序号</th>
+              <th>当前任务</th>
+            </tr>
+          </thead>
+          <tbody id="ui-workers"></tbody>
+        </table>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title">作业日志</div>
+          <div class="panel-note">最近 200 条</div>
+        </div>
+        <div class="log" id="ui-log"></div>
+      </div>
+    </div>
+  </div>
+</body>
 
 </html>

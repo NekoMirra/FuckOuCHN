@@ -1,4 +1,4 @@
-import test, { expect } from '@playwright/test';
+import { test, expect } from '@playwright/test';
 import AIModel from '../src/ai/AIModel.js';
 import ExamProc from '../src/course/processor/ExamProc.js';
 

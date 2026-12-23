@@ -28,6 +28,16 @@ export type SubjectType =
 export type SubjectId = number;
 export type OptionId = number;
 
+const RETRIABLE_NETWORK_CODES = ['ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE'];
+
+// 读取 axios 网络错误的 code；非网络错误返回空串
+function networkErrorCode(error: unknown): string {
+  if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+    return error.code;
+  }
+  return '';
+}
+
 export default class {
   #activityId: number;
   #axios: Axios;
@@ -45,11 +55,23 @@ export default class {
   }
 
   addCookies(cookies: Array<{ name: string; value: string }>) {
-    // console.log('Exam add Cookies:\n', cookies);
-
     const headers = this.#axios.defaults.headers;
-    headers.common['Cookie'] = cookies
-      .map((cookie) => `${cookie.name}=${cookie.value}`)
+    const existing = String(headers.common['Cookie'] ?? '');
+    const map = new Map<string, string>();
+    for (const part of existing.split(';')) {
+      const trimmed = part.trim();
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) {
+        map.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+      }
+    }
+    for (const cookie of cookies) {
+      if (cookie.name && cookie.value != null) {
+        map.set(cookie.name, cookie.value);
+      }
+    }
+    headers.common['Cookie'] = Array.from(map.entries())
+      .map(([k, v]) => `${k}=${v}`)
       .join('; ');
   }
 
@@ -140,9 +162,10 @@ export default class {
   async getSubmissions() {
     const response = await this.#axios
       .get('submissions')
-      .catch((resp: AxiosResponse) => {
-        if (resp.status == HttpStatusCode.NotFound) return { data: {} };
-        throw resp.statusText;
+      .catch((err: any) => {
+        const status = err?.response?.status ?? err?.status;
+        if (status == HttpStatusCode.NotFound) return { data: {} };
+        throw err;
       });
 
     const submissions: {
@@ -295,7 +318,9 @@ export default class {
     }>;
   }> {
     const url = 'submissions/storage';
-    let response = await this.#axios.get(url).catch(() => void 0);
+    let response = await this.#axios
+      .get(url, { headers: { Connection: 'close' } })
+      .catch(() => void 0);
 
     // 准备题目列表，展开 cloze 等复合题目的 sub_subjects
     const expandedSubjects: Array<{
@@ -327,8 +352,12 @@ export default class {
       }
     }
 
-    if (!response || response.status == HttpStatusCode.NotFound) {
-      response = await this.#axios.post(url, {
+    if (
+      !response ||
+      response.status == HttpStatusCode.NotFound ||
+      !response.data?.id
+    ) {
+      const payload = {
         exam_paper_instance_id: distribute.exam_paper_instance_id,
         exam_submission_id: null,
         subjects: expandedSubjects,
@@ -336,7 +365,24 @@ export default class {
           answered_num: 0,
           total_subjects: expandedSubjects.length, // 使用展开后的实际题目数量
         },
-      });
+      };
+      // 同一 paper instance 重复初始化返回同一 submission，POST 可安全重放
+      let networkAttempt = 0;
+      while (true) {
+        try {
+          response = await this.#axios.post(url, payload, {
+            headers: { Connection: 'close' },
+          });
+          break;
+        } catch (e) {
+          const code = networkErrorCode(e);
+          if (networkAttempt >= 6 || !RETRIABLE_NETWORK_CODES.includes(code)) throw e;
+          networkAttempt++;
+          const delay = Math.min(10000, 2000 * networkAttempt);
+          console.warn(`创建答题记录网络中断 (${code})，${delay / 1000}s 后重试`);
+          await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        }
+      }
     }
 
     return {
@@ -364,22 +410,39 @@ export default class {
     }>,
     totalSubjects: number,
   ) {
-    const response = await this.#axios.post('submissions', {
-      exam_paper_instance_id: examPaperInstanceId,
-      exam_submission_id: examSubmissionId,
-      progress: {
-        answered_num: subjects.length,
-        total_subjects: totalSubjects,
-      },
-      reason: 'user',
-      subjects: subjects.map((subject) => ({
-        subject_id: subject.subjectId,
-        answer_option_ids: subject.answerOptionIds,
-        ...(subject.answerText ? { answer_text: subject.answerText } : {}),
-        subject_updated_at: subject.updatedAt,
-      })),
-    });
+    // 提交前连接常被 WAF 重置，重试到成功为止；站点对同一答题记录允许多次提交
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const response = await this.#axios.post(
+          'submissions',
+          {
+            exam_paper_instance_id: examPaperInstanceId,
+            exam_submission_id: examSubmissionId,
+            progress: {
+              answered_num: subjects.length,
+              total_subjects: totalSubjects,
+            },
+            reason: 'user',
+            subjects: subjects.map((subject) => ({
+              subject_id: subject.subjectId,
+              answer_option_ids: subject.answerOptionIds,
+              ...(subject.answerText ? { answer_text: subject.answerText } : {}),
+              subject_updated_at: subject.updatedAt,
+            })),
+          },
+          { headers: { Connection: 'close' } },
+        );
 
-    return response.data;
+        return response.data;
+      } catch (e) {
+        const code = networkErrorCode(e);
+        if (!RETRIABLE_NETWORK_CODES.includes(code) || attempt >= 6) {
+          throw e;
+        }
+        const delay = Math.min(10000, 2000 * attempt);
+        console.log(`提交答案网络中断 (${code})，${delay / 1000}s 后重试`);
+        await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      }
+    }
   }
 }

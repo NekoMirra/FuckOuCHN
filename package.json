@@ -1,12 +1,15 @@
 {
   "name": "ims-tech-auto",
-  "version": "1.0.2",
+  "version": "2.0.0",
   "description": "this is 国开精灵auto program",
   "main": "./dist/src/index.js",
   "type": "module",
   "author": "lidong",
   "license": "MIT",
   "private": true,
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "build": {
     "appId": "org.github.imstech",
     "productName": "ImsTechAuto",
@@ -28,26 +31,29 @@
     }
   },
   "scripts": {
-    "build": "tsc -b core && tsc",
-    "start:electron": "chcp 65001 && yarn build && electron ./dist/src",
-    "build:electron": "yarn build && electron-builder"
+    "build": "tsc -b core && tsc && node scripts/copy-assets.mjs",
+    "test": "yarn --cwd core test",
+    "start:electron": "yarn build && electron ./dist/src",
+    "start:electron:win": "chcp 65001 && yarn build && electron ./dist/src",
+    "build:electron": "yarn build && electron-builder",
+    "format": "prettier --write ./src ./core/src"
   },
   "workspaces": [
     "core"
   ],
   "devDependencies": {
-    "@electron/fuses": "^1.8.0",
-    "@playwright/test": "^1.48.1",
-    "@types/node": "^22.9.0",
-    "electron": "^33.2.0",
-    "electron-builder": "^26.0.12",
-    "prettier": "^3.3.3",
-    "ts-node": "^10.9.2",
-    "typescript": "^5.4.5"
+    "@electron/fuses": "^2.1.3",
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^26.6.11",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "prettier": "^3.10.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@ims-tech-auto/core": "^1.0.0",
-    "playwright": "^1.44.0",
+    "@ims-tech-auto/core": "^2.0.0",
+    "playwright": "^1.65.2",
     "playwright-extra": "^4.3.6",
     "puppeteer-extra-plugin-stealth": "^2.11.2",
     "source-map-support": "^0.5.21"

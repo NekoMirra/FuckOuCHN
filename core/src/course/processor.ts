@@ -1,13 +1,21 @@
-import { Page } from 'playwright';
-
-import fs from 'fs';
-import path from 'path';
-
-import { fileURLToPath } from 'url';
-import { dirname } from 'path';
-
-import { CourseProgress, CourseInfo } from './search.js';
+import type { Page } from 'playwright';
+import type { CourseProgress, CourseInfo } from './search.js';
 import Config from '../config.js';
+
+import ApiActivityProc from './processor/ApiActivityProc.js';
+import ClassroomProc from './processor/ClassroomProc.js';
+import ExamProc from './processor/ExamProc.js';
+import ForumProc from './processor/ForumProc.js';
+import HomeworkProc from './processor/HomeworkProc.js';
+import LessonProc from './processor/LessonProc.js';
+import LessonReplayProc from './processor/LessonReplayProc.js';
+import MaterialProc from './processor/MaterialProc.js';
+import OnlineVideoProc from './processor/OnlineVideoProc.js';
+import PageProc from './processor/PageProc.js';
+import QuestionnaireProc from './processor/QuestionnaireProc.js';
+import SlideProc from './processor/SlideProc.js';
+import TencentMeetingProc from './processor/TencentMeetingProc.js';
+import WebLinkProc from './processor/WebLinkProc.js';
 
 const COURSE_TYPE = {
   web_link: '线上链接',
@@ -60,15 +68,20 @@ type CourseType = keyof typeof COURSE_TYPE;
 interface Processor {
   name: CourseType;
   /**
-   * 回调
-   * 执行条件, true 执行 exec(...), 反之不执行
-   * condition == null 同样执行 exec(...)
-   * @param 课程信息
+   * 是否需要浏览器先导航到活动页面（默认 true）。
+   * 纯 API 驱动的处理器（如 ExamProc/ClassroomProc）可设为 false，避免无意义的页面加载和 SPA 等待。
+   */
+  requiresPage?: boolean;
+  /**
+   * 执行条件回调，返回 false 时跳过执行。
    */
   condition?: (courseInfo: CourseInfo) => Promise<boolean>;
   /**
+   * 纯接口执行入口：返回 true 表示活动已完成，跳过页面导航与 DOM 解析。
+   */
+  apiExec?: (courseInfo: CourseInfo) => Promise<boolean>;
+  /**
    * 处理课程逻辑
-   * @param page 当前页面对象
    */
   exec: (page: Page) => Promise<void>;
 }
@@ -76,9 +89,7 @@ interface Processor {
 type ProcessorCtor = new () => Processor;
 
 // IMPORTANT:
-// Processor 默认导出是 class，我们必须「每次处理课程」都创建新实例。
-// 否则在并发模式下，单例 Processor 内部保存的状态（例如 ExamProc.#courseInfo）会被不同 worker 覆盖，
-// 导致出现 “error course info is null / Cannot read properties of undefined (reading 'activityId')”。
+// 必须「每次处理课程」都创建新实例，防止并发模式下实例内部状态（如 ExamProc.#courseInfo）相互覆盖。
 const processorTable: Partial<Record<CourseType, ProcessorCtor>> = {};
 
 function registerProcessor(ctor: ProcessorCtor, name: CourseType) {
@@ -90,28 +101,24 @@ function getProcessor(name: CourseType) {
   return ctor ? new ctor() : void 0;
 }
 
-function isProcessor(obj: any): obj is Processor {
-  return (
-    typeof obj === 'object' &&
-    obj != null &&
-    typeof obj.name === 'string' &&
-    hasCourseType(obj.name) &&
-    (obj.condition === void 0 || typeof obj.condition === 'function') &&
-    typeof obj.exec == 'function'
-  );
+function getRegisteredProcessorNames(): CourseType[] {
+  return Object.keys(processorTable) as CourseType[];
 }
 
 // 视频类处理器名称列表
-const VIDEO_PROCESSORS: CourseType[] = ['online_video', 'lesson', 'lesson_replay', 'slide'];
+const VIDEO_PROCESSORS = new Set<CourseType>([
+  'online_video',
+  'lesson',
+  'lesson_replay',
+  'slide',
+]);
 
 // 判断处理器是否应该启用（细粒度控制）
 function shouldEnableProcessor(name: CourseType): boolean {
-  // 视频类
-  if (VIDEO_PROCESSORS.includes(name)) {
+  if (VIDEO_PROCESSORS.has(name)) {
     return Config.features.enableVideo;
   }
 
-  // 测试类 - 独立控制
   switch (name) {
     case 'exam':
       return Config.features.enableExam;
@@ -129,51 +136,80 @@ function shouldEnableProcessor(name: CourseType): boolean {
       return Config.features.enableHomework;
     case 'tencent_meeting':
       return Config.features.enableTencentMeeting;
+    default:
+      return true;
   }
-
-  // 未分类的处理器默认启用
-  return true;
 }
 
-// 获取当前模块的路径
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+// 静态注册全部 12 种内置处理器：补齐 lesson / lesson_replay / slide / homework，消除启动竞态
+const BUILTIN_PROCESSORS: Array<[CourseType, ProcessorCtor]> = [
+  ['online_video', OnlineVideoProc],
+  ['lesson', LessonProc],
+  ['lesson_replay', LessonReplayProc],
+  ['slide', SlideProc],
+  ['exam', ExamProc],
+  ['classroom', ClassroomProc],
+  ['page', PageProc],
+  ['material', MaterialProc],
+  ['forum', ForumProc],
+  ['web_link', WebLinkProc],
+  ['homework', HomeworkProc],
+  ['tencent_meeting', TencentMeetingProc],
+  ['questionnaire', QuestionnaireProc],
+];
 
-// 定义脚本文件夹路径
-const scriptsFolder = path.join(__dirname, 'processor');
+for (const [name, Ctor] of BUILTIN_PROCESSORS) {
+  if (shouldEnableProcessor(name)) {
+    registerProcessor(Ctor, name);
+    console.log(`✅ 已注册处理器: ${name} (${getCourseType(name)})`);
+  } else {
+    console.log(`⏭️ 跳过处理器: ${name} (${getCourseType(name)}) - 功能已关闭`);
+  }
+}
 
-// 读取目录中的所有脚本文件
-fs.readdirSync(scriptsFolder)
-  .filter((s) => s.endsWith('.js')) // 过滤出 .js 文件
-  .forEach(async (file) => {
-    const filePath = path.join(scriptsFolder, file);
+// 无专属 DOM 逻辑、只能靠「标记已读」接口完成的类型（词汇表/反馈/第三方教材/各类直播）
+const API_ONLY_TYPES: CourseType[] = [
+  'vocabulary',
+  'feedback',
+  'scorm',
+  'interaction',
+  'mix_task',
+  'virtual_experiment',
+  'chatroom',
+  'virtual_classroom',
+  'zoom',
+  'microsoft_teams_meeting',
+  'webex_meeting',
+  'welink',
+  'classin',
+  'live_record',
+  'select_student',
+  'race_answer',
+  'number_rollcall',
+  'qr_rollcall',
+  'dingtalk_meeting',
+];
 
-    // 将文件路径转换为 file:// URL 格式
-    const fileUrl = new URL(`file://${filePath}`);
+const registeredApiOnly = API_ONLY_TYPES.filter((name) => {
+  if (!shouldEnableProcessor(name)) {
+    return false;
+  }
+  registerProcessor(ApiActivityProc, name);
+  return true;
+});
 
-    await import(fileUrl.href) // 使用合法的 file:// URL
-      .then((m) => {
-        const Ctor = m.default as ProcessorCtor;
-        const processor = new Ctor();
-
-        if (isProcessor(processor)) {
-          // 根据功能开关决定是否注册
-          if (shouldEnableProcessor(processor.name)) {
-            registerProcessor(Ctor, processor.name);
-            console.log(`✅ 已注册处理器: ${processor.name} (${getCourseType(processor.name)})`);
-          } else {
-            console.log(`⏭️ 跳过处理器: ${processor.name} (${getCourseType(processor.name)}) - 功能已关闭`);
-          }
-        } else {
-          throw new Error(`文件: ${filePath} 不是一个 Processor`);
-        }
-      })
-      .catch((e) => {
-        console.error(`Error loading ${file}`);
-        throw e;
-      });
-  });
+console.log(
+  `✅ 已注册接口型处理器: ${registeredApiOnly.length} 种 (${registeredApiOnly
+    .map((name) => getCourseType(name))
+    .join('、')})`,
+);
 
 export type { CourseType, Processor, StrategyFunc };
 
-export { getCourseType, hasCourseType, getProcessor, registerProcessor };
+export {
+  getCourseType,
+  hasCourseType,
+  getProcessor,
+  registerProcessor,
+  getRegisteredProcessorNames,
+};
